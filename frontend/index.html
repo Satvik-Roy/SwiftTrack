@@ -1,0 +1,1018 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>SwiftTrack | Live Command Center</title>
+        <link
+            rel="stylesheet"
+            href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        />
+        <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+        <script src="https://unpkg.com/leaflet.heat/dist/leaflet-heat.js"></script>
+        <style>
+            :root {
+                --brand-accent: #00ffcc;
+                --bg-dark: #0f172a;
+                --premium-gold: #ffcc00;
+                --surge-orange: #ff9900;
+            }
+            body {
+                margin: 0;
+                padding: 0;
+                font-family: "Segoe UI", system-ui, sans-serif;
+                background: var(--bg-dark);
+                color: white;
+                overflow: hidden;
+            }
+            #map {
+                height: 100vh;
+                width: 100vw;
+                background: #1a1a2e;
+            }
+
+            .dashboard {
+                position: absolute;
+                top: 20px;
+                left: 20px;
+                z-index: 1000;
+                background: rgba(15, 23, 42, 0.85);
+                backdrop-filter: blur(12px);
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                border-radius: 16px;
+                padding: 24px;
+                width: 300px;
+                box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+            }
+            .dashboard h1 {
+                margin: 0 0 5px 0;
+                font-size: 1.5rem;
+                letter-spacing: 1px;
+            }
+            .dashboard h1 span {
+                color: var(--brand-accent);
+            }
+            .status-indicator {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                font-size: 0.9rem;
+                color: #94a3b8;
+                margin-bottom: 20px;
+            }
+            .pulse-dot {
+                width: 10px;
+                height: 10px;
+                background: var(--brand-accent);
+                border-radius: 50%;
+                box-shadow: 0 0 10px var(--brand-accent);
+                animation: pulse 1.5s infinite;
+            }
+
+            .stat-box {
+                background: rgba(0, 0, 0, 0.4);
+                border-radius: 8px;
+                padding: 12px;
+                margin-bottom: 10px;
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+            }
+            .stat-label {
+                color: #94a3b8;
+                font-size: 0.85rem;
+                text-transform: uppercase;
+                letter-spacing: 1px;
+            }
+            .stat-value {
+                font-size: 1.2rem;
+                font-weight: bold;
+                color: white;
+            }
+
+            /* TACTICAL TOGGLES */
+            .tactical-controls {
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 8px;
+                margin-top: 15px;
+            }
+            .tactic-btn {
+                padding: 10px;
+                background: rgba(0, 0, 0, 0.4);
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                color: #94a3b8;
+                border-radius: 6px;
+                cursor: pointer;
+                font-size: 0.7rem;
+                font-weight: bold;
+                text-transform: uppercase;
+                transition: all 0.2s;
+            }
+            .tactic-btn.active {
+                background: var(--brand-accent);
+                color: #000;
+                border-color: var(--brand-accent);
+            }
+            .tactic-btn.active.surge {
+                background: var(--surge-orange);
+                border-color: var(--surge-orange);
+                color: #fff;
+            }
+
+            .cargo-selector {
+                display: flex;
+                gap: 5px;
+                margin-top: 15px;
+            }
+            .cargo-btn {
+                flex: 1;
+                padding: 8px 0;
+                background: rgba(0, 0, 0, 0.4);
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                color: #94a3b8;
+                border-radius: 6px;
+                cursor: pointer;
+                font-size: 0.8rem;
+                font-weight: bold;
+                transition: all 0.2s;
+            }
+            .cargo-btn.active.std {
+                background: #ffcc00;
+                color: #000;
+                border-color: #ffcc00;
+            }
+            .cargo-btn.active.med {
+                background: #ff3366;
+                color: #fff;
+                border-color: #ff3366;
+            }
+            .cargo-btn.active.cold {
+                background: #00aaff;
+                color: #fff;
+                border-color: #00aaff;
+            }
+
+            .ledger-panel {
+                position: absolute;
+                top: 20px;
+                right: 20px;
+                z-index: 1000;
+                background: rgba(15, 23, 42, 0.85);
+                backdrop-filter: blur(12px);
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                border-radius: 16px;
+                padding: 20px;
+                width: 320px;
+                height: calc(100vh - 80px);
+                box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+                display: flex;
+                flex-direction: column;
+            }
+            .ledger-panel h2 {
+                margin: 0 0 15px 0;
+                font-size: 1.1rem;
+                color: white;
+                border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+                padding-bottom: 15px;
+                text-transform: uppercase;
+                letter-spacing: 1px;
+            }
+            .ledger-list {
+                list-style: none;
+                padding: 0;
+                margin: 0;
+                overflow-y: auto;
+                flex-grow: 1;
+            }
+            .ledger-list::-webkit-scrollbar {
+                width: 6px;
+            }
+            .ledger-list::-webkit-scrollbar-thumb {
+                background: rgba(255, 255, 255, 0.2);
+                border-radius: 3px;
+            }
+
+            .log-entry {
+                background: rgba(0, 0, 0, 0.3);
+                border-radius: 8px;
+                padding: 12px;
+                margin-bottom: 10px;
+                font-size: 0.85rem;
+                border-left: 3px solid #94a3b8;
+                animation: slideIn 0.3s ease-out;
+            }
+            .log-time {
+                color: #94a3b8;
+                margin-right: 5px;
+                font-family: monospace;
+                font-size: 0.75rem;
+                display: block;
+                margin-bottom: 4px;
+            }
+            .log-info {
+                border-left-color: #ffcc00;
+            }
+            .log-med {
+                border-left-color: #ff3366;
+            }
+            .log-cold {
+                border-left-color: #00aaff;
+            }
+            .log-warning {
+                border-left-color: #ff00aa;
+            }
+            .log-success {
+                border-left-color: #00ffcc;
+            }
+            .log-tactical {
+                border-left-color: #00aaff;
+                color: #e2f1ff;
+            }
+
+            .inspector-panel {
+                position: absolute;
+                bottom: 20px;
+                left: 20px;
+                z-index: 1000;
+                background: rgba(15, 23, 42, 0.95);
+                backdrop-filter: blur(16px);
+                border: 1px solid rgba(0, 255, 204, 0.3);
+                border-radius: 16px;
+                padding: 20px;
+                width: 300px;
+                box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+                display: none;
+                transform: translateY(20px);
+                opacity: 0;
+                transition: all 0.3s ease;
+            }
+            .inspector-panel.active {
+                display: block;
+                transform: translateY(0);
+                opacity: 1;
+            }
+
+            .inspector-profile {
+                display: flex;
+                align-items: center;
+                gap: 15px;
+                margin-bottom: 20px;
+                border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+                padding-bottom: 15px;
+            }
+            .avatar-img {
+                width: 50px;
+                height: 50px;
+                border-radius: 50%;
+                border: 2px solid var(--brand-accent);
+                background: #1a1a2e;
+            }
+            .profile-info {
+                flex-grow: 1;
+            }
+            .profile-name {
+                font-size: 1.1rem;
+                font-weight: bold;
+                margin: 0 0 2px 0;
+            }
+            .profile-rating {
+                font-size: 0.8rem;
+                color: #ffcc00;
+                display: flex;
+                align-items: center;
+                gap: 4px;
+            }
+
+            .close-btn {
+                position: absolute;
+                top: 15px;
+                right: 15px;
+                background: none;
+                border: none;
+                color: #94a3b8;
+                font-size: 1.2rem;
+                cursor: pointer;
+                transition: color 0.2s;
+            }
+            .close-btn:hover {
+                color: white;
+            }
+            .data-row {
+                display: flex;
+                justify-content: space-between;
+                margin-bottom: 12px;
+                align-items: center;
+            }
+            .data-label {
+                color: #94a3b8;
+                text-transform: uppercase;
+                font-size: 0.75rem;
+                letter-spacing: 1px;
+            }
+            .data-value {
+                font-family: monospace;
+                color: white;
+                font-size: 1.1rem;
+            }
+            .tag-badge {
+                background: rgba(255, 204, 0, 0.2);
+                color: var(--premium-gold);
+                padding: 2px 6px;
+                border-radius: 4px;
+                font-size: 0.7rem;
+                font-weight: bold;
+            }
+
+            .leaflet-marker-icon {
+                transition: transform 0.15s linear !important;
+            }
+            .custom-rider-icon {
+                cursor: pointer;
+            }
+
+            /* INDUSTRIAL HUB ICON */
+            .custom-hub-icon {
+                filter: drop-shadow(0px 4px 6px rgba(255, 153, 0, 0.5));
+            }
+
+            @keyframes pulse {
+                0% {
+                    box-shadow: 0 0 0 0 rgba(255, 204, 0, 0.7);
+                }
+                70% {
+                    box-shadow: 0 0 0 10px rgba(255, 204, 0, 0);
+                }
+                100% {
+                    box-shadow: 0 0 0 0 rgba(255, 204, 0, 0);
+                }
+            }
+            @keyframes slideIn {
+                from {
+                    opacity: 0;
+                    transform: translateX(20px);
+                }
+                to {
+                    opacity: 1;
+                    transform: translateX(0);
+                }
+            }
+            .leaflet-tile {
+                filter: brightness(0.6) invert(1) contrast(3) hue-rotate(200deg)
+                    saturate(0.3) brightness(0.7);
+            }
+        </style>
+    </head>
+    <body>
+        <div class="dashboard" id="dashboard-ui">
+            <h1>Swift<span>Track</span></h1>
+            <div class="status-indicator">
+                <div class="pulse-dot"></div>
+                <span id="connection-status">Connecting...</span>
+            </div>
+            <div class="stat-box">
+                <span class="stat-label">Active Fleet</span
+                ><span class="stat-value" id="active-riders">0</span>
+            </div>
+            <div class="stat-box">
+                <span class="stat-label">System</span
+                ><span class="stat-value" style="color: var(--brand-accent)"
+                    >ONLINE</span
+                >
+            </div>
+
+            <div class="tactical-controls">
+                <button
+                    id="heat-toggle"
+                    class="tactic-btn"
+                    onclick="toggleHeatmap()"
+                >
+                    Surge Map
+                </button>
+                <button
+                    id="surge-toggle"
+                    class="tactic-btn"
+                    onclick="toggleSurgeCharge()"
+                >
+                    1.8x Surge
+                </button>
+            </div>
+
+            <div
+                style="
+                    margin-top: 20px;
+                    font-size: 0.8rem;
+                    color: #94a3b8;
+                    text-transform: uppercase;
+                "
+            >
+                Cargo Payload
+            </div>
+            <div class="cargo-selector">
+                <button class="cargo-btn active std" onclick="setCargo('STD')">
+                    Food
+                </button>
+                <button class="cargo-btn med" onclick="setCargo('MED')">
+                    Medical
+                </button>
+                <button class="cargo-btn cold" onclick="setCargo('COLD')">
+                    Cold
+                </button>
+            </div>
+        </div>
+
+        <div class="ledger-panel" id="ledger-ui">
+            <h2>Live Order Feed</h2>
+            <ul class="ledger-list" id="order-ledger"></ul>
+        </div>
+
+        <div class="inspector-panel" id="inspector-ui">
+            <button class="close-btn" onclick="closeInspector()">✕</button>
+            <div class="inspector-profile">
+                <img src="" id="insp-avatar" class="avatar-img" alt="Avatar" />
+                <div class="profile-info">
+                    <p class="profile-name" id="insp-name">Agent Name</p>
+                    <div class="profile-rating">
+                        <span>★</span> <span id="insp-rating">4.9</span>
+                        <span
+                            id="insp-tier"
+                            class="tag-badge"
+                            style="margin-left: 5px"
+                            >STD</span
+                        >
+                    </div>
+                </div>
+            </div>
+
+            <div class="data-row">
+                <span class="data-label">Status</span
+                ><span
+                    class="data-value"
+                    id="insp-status"
+                    style="color: #00ffcc; font-weight: bold"
+                    >STANDBY</span
+                >
+            </div>
+            <div class="data-row">
+                <span class="data-label">Latitude</span
+                ><span class="data-value" id="insp-lat">0.0000</span>
+            </div>
+            <div class="data-row">
+                <span class="data-label">Longitude</span
+                ><span class="data-value" id="insp-lon">0.0000</span>
+            </div>
+            <div class="data-row">
+                <span class="data-label">Heading</span
+                ><span class="data-value" id="insp-heading">0°</span>
+            </div>
+        </div>
+
+        <div id="map"></div>
+
+        <script>
+            const map = L.map("map", { zoomControl: false }).setView(
+                [25.618, 85.1438],
+                14,
+            );
+            L.tileLayer(
+                "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+            ).addTo(map);
+
+            // SLEEK OFFLINE SVG ICON
+            const riderSvg = `<svg width="100%" height="100%" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14.5 13.5L14 10C14 10 13.5 9 12 9H9.5L8 12.5M16 18.5C17.3807 18.5 18.5 17.3807 18.5 16C18.5 14.6193 17.3807 13.5 16 13.5C14.6193 13.5 13.5 14.6193 13.5 16C13.5 17.3807 14.6193 18.5 16 18.5ZM7 18.5C8.38071 18.5 9.5 17.3807 9.5 16C9.5 14.6193 8.38071 13.5 7 13.5C5.61929 13.5 4.5 14.6193 4.5 16C4.5 17.3807 5.61929 18.5 7 18.5Z" stroke="#00ffcc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 9V6.5C12 5.67157 12.6716 5 13.5 5H15M8 12.5L5 12C4 12 3 13 3 14" stroke="#00ffcc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+            const riderIcon = L.divIcon({
+                className: "custom-rider-icon",
+                html: `<div style="width: 28px; height: 28px; background: #0f172a; border: 2px solid #00ffcc; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 10px #00ffcc; transition: transform 0.2s;">${riderSvg}</div>`,
+                iconSize: [32, 32],
+                iconAnchor: [16, 16],
+            });
+            const hubIcon = L.divIcon({
+                className: "custom-hub-icon",
+                html: `<img src="https://cdn-icons-png.flaticon.com/512/2312/2312683.png" style="width:100%; height:100%;" alt="Hub"/>`,
+                iconSize: [36, 36],
+                iconAnchor: [18, 18],
+            });
+            const rallyIcon = L.divIcon({
+                className: "custom-rally-icon",
+                html: `<div style="font-size: 28px; filter: drop-shadow(0 0 8px #00aaff);">🚩</div>`,
+                iconSize: [28, 28],
+                iconAnchor: [14, 28],
+            });
+
+            const logisticsNodes = {
+                "North Hub": [25.618, 85.1354],
+                "Central Hub": [25.6181, 85.135],
+                "South Node": [25.6119, 85.1189],
+                "West Node": [25.6114, 85.1158],
+                "East Hub": [25.625, 85.12],
+                "City Center Hub": [25.605, 85.145],
+            };
+            Object.entries(logisticsNodes).forEach(([name, coords]) => {
+                L.marker(coords, { icon: hubIcon }).addTo(map).bindPopup(name);
+            });
+
+            L.circle([25.61, 85.13], {
+                color: "red",
+                fillColor: "#f03",
+                fillOpacity: 0.1,
+                radius: 1200,
+            })
+                .addTo(map)
+                .bindPopup("Congestion Zone");
+
+            const markers = {};
+            const riderLines = {};
+            const fullRoutes = {};
+            const manualMarkers = {};
+            const orderStates = {};
+            const etas = {}; // ETA STORE Added
+
+            let manualOrderCount = 0;
+            let rallyMarker = null;
+            let heatLayer = null;
+
+            let heatmapEnabled = false;
+            let surgeActive = false;
+
+            const driverNames = [
+                "Rahul S.",
+                "Amit K.",
+                "Priya M.",
+                "Vikram T.",
+                "Neha R.",
+                "Sanjay P.",
+                "Ravi D.",
+                "Anjali V.",
+                "Karan B.",
+                "Pooja N.",
+            ];
+            let selectedCargo = "STD";
+            let selectedRider = null;
+
+            const inspectorEl = document.getElementById("inspector-ui");
+            const statusEl = document.getElementById("connection-status");
+            const riderCountEl = document.getElementById("active-riders");
+            const ledgerEl = document.getElementById("order-ledger");
+
+            function toggleHeatmap() {
+                heatmapEnabled = !heatmapEnabled;
+                document
+                    .getElementById("heat-toggle")
+                    .classList.toggle("active");
+                if (!heatmapEnabled && heatLayer) {
+                    map.removeLayer(heatLayer);
+                    heatLayer = null;
+                }
+            }
+
+            function toggleSurgeCharge() {
+                surgeActive = !surgeActive;
+                document
+                    .getElementById("surge-toggle")
+                    .classList.toggle("active");
+            }
+
+            function setCargo(type) {
+                selectedCargo = type;
+                document
+                    .querySelectorAll(".cargo-btn")
+                    .forEach((btn) => btn.classList.remove("active"));
+                document
+                    .querySelector(`.cargo-btn.${type.toLowerCase()}`)
+                    .classList.add("active");
+            }
+
+            // ADDLOG UPDATED: Includes isNewOrder flag to render ETA element safely
+            function addLog(orderId, message, type, isNewOrder = false) {
+                const li = document.createElement("li");
+                li.className = `log-entry log-${type}`;
+                const time = new Date().toLocaleTimeString([], {
+                    hour12: false,
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                });
+
+                let etaHtml = "";
+                if (isNewOrder) {
+                    const etaVal = etas[orderId]
+                        ? `${etas[orderId]}m`
+                        : "Calc...";
+                    etaHtml = `<br><span id="eta-${orderId}" style="color: var(--brand-accent); font-family: monospace; font-weight: bold; margin-top: 5px; display: inline-block;">ETA: ${etaVal}</span>`;
+                }
+
+                const surgeNotice =
+                    surgeActive && type === "info"
+                        ? '<br><span style="color:#ff9900; font-weight:bold; font-size:0.75rem;">1.8x SURGE APPLIED</span>'
+                        : "";
+                li.innerHTML = `<span class="log-time">[${time}] ${orderId}</span> ${message} ${surgeNotice} ${etaHtml}`;
+                ledgerEl.prepend(li);
+            }
+
+            function openInspector(id) {
+                selectedRider = id;
+                const rawNumber = id.replace(/\D/g, "");
+                const numId = parseInt(rawNumber) || 1;
+                const name = driverNames[numId % driverNames.length];
+                const rating = (4.5 + ((numId * 7) % 5) / 10).toFixed(1);
+
+                document.getElementById("insp-name").innerText =
+                    name + ` (R-${rawNumber})`;
+                document.getElementById("insp-rating").innerText = rating;
+                document.getElementById("insp-avatar").src =
+                    `https://ui-avatars.com/api/?name=${name}&background=0f172a&color=00ffcc&bold=true`;
+
+                inspectorEl.classList.remove("active");
+                setTimeout(() => inspectorEl.classList.add("active"), 10);
+            }
+
+            function closeInspector() {
+                selectedRider = null;
+                inspectorEl.classList.remove("active");
+            }
+
+            let ws = null;
+            try {
+                ws = new WebSocket("ws://localhost:3000");
+                ws.onopen = () => {
+                    statusEl.innerText = "Live Telemetry Active";
+                    statusEl.style.color = "#00ffcc";
+                };
+
+                ws.onmessage = (event) => {
+                    const snapshot = event.data;
+                    if (!snapshot) return;
+                    const entries = snapshot.split("|");
+
+                    const activeCount = entries.filter((e) =>
+                        e.includes("_loc"),
+                    ).length;
+                    if (activeCount > 0) riderCountEl.innerText = activeCount;
+
+                    entries.forEach((entry) => {
+                        const parts = entry.split(" ");
+                        if (parts.length < 2) return;
+                        const key = parts[0];
+                        const data = parts[1];
+
+                        // THE ETA INTERCEPT: Catches _ETA before the MANUAL- check
+                        if (key.endsWith("_ETA")) {
+                            const id = key.replace("_ETA", "");
+                            etas[id] = data.trim();
+                            const etaEl = document.getElementById(`eta-${id}`);
+                            if (etaEl) {
+                                etaEl.innerText = `ETA: ${etas[id]}m`;
+                            }
+                        } else if (key.endsWith("_route")) {
+                            const id = key.replace("_route", "");
+                            const cleanData = data.trim();
+                            if (cleanData === "CLEAR") {
+                                fullRoutes[id] = [];
+                                if (riderLines[id]) {
+                                    map.removeLayer(riderLines[id]);
+                                    delete riderLines[id];
+                                }
+                            } else {
+                                const pathData = cleanData
+                                    .split(";")
+                                    .filter((p) => p.includes(","));
+                                fullRoutes[id] = pathData.map((pt) =>
+                                    pt.split(",").map(parseFloat),
+                                );
+                            }
+                        } else if (key.endsWith("_loc")) {
+                            const id = key.replace("_loc", "");
+                            const coords = data.split(",");
+                            const currentLat = parseFloat(coords[0]);
+                            const currentLon = parseFloat(coords[1]);
+                            const statusFlag = coords[2] || "CLEAR";
+                            const tierFlag = (coords[3] || "STD").trim();
+
+                            const currentPos = L.latLng(currentLat, currentLon);
+                            let currentAngle = 0;
+
+                            if (markers[id]) {
+                                const lastPos = markers[id].getLatLng();
+                                if (
+                                    lastPos.lat !== currentLat ||
+                                    lastPos.lng !== currentLon
+                                ) {
+                                    const dy = currentLat - lastPos.lat;
+                                    const dx = currentLon - lastPos.lng;
+                                    currentAngle =
+                                        Math.atan2(dx, dy) * (180 / Math.PI);
+                                    const iconEl = markers[id]
+                                        .getElement()
+                                        .querySelector("img");
+                                    if (iconEl)
+                                        iconEl.style.transform = `rotate(${currentAngle}deg)`;
+                                }
+                                markers[id].setLatLng(currentPos);
+                            } else {
+                                markers[id] = L.marker(currentPos, {
+                                    icon: riderIcon,
+                                }).addTo(map);
+                                markers[id].on("click", () =>
+                                    openInspector(id),
+                                );
+                            }
+
+                            if (selectedRider === id) {
+                                document.getElementById("insp-lat").innerText =
+                                    currentLat.toFixed(4);
+                                document.getElementById("insp-lon").innerText =
+                                    currentLon.toFixed(4);
+                                if (currentAngle !== 0) {
+                                    let compassAngle =
+                                        (90 - currentAngle + 360) % 360;
+                                    document.getElementById(
+                                        "insp-heading",
+                                    ).innerText =
+                                        `${Math.round(compassAngle)}°`;
+                                }
+
+                                const tierEl =
+                                    document.getElementById("insp-tier");
+                                tierEl.innerText = tierFlag;
+                                if (tierFlag === "PRM") {
+                                    tierEl.style.color = "#fff";
+                                    tierEl.style.background = "#ffaa00";
+                                } else if (tierFlag === "QRT") {
+                                    tierEl.style.color = "#fff";
+                                    tierEl.style.background = "#00aaff";
+                                } else {
+                                    tierEl.style.color = "var(--premium-gold)";
+                                    tierEl.style.background =
+                                        "rgba(255, 204, 0, 0.2)";
+                                }
+
+                                const statusTextEl =
+                                    document.getElementById("insp-status");
+                                if (statusFlag === "TRAFFIC") {
+                                    statusTextEl.innerText = "IN TRAFFIC";
+                                    statusTextEl.style.color = "#ff3333";
+                                } else if (
+                                    fullRoutes[id] &&
+                                    fullRoutes[id].length > 0
+                                ) {
+                                    statusTextEl.innerText = "IN TRANSIT";
+                                    statusTextEl.style.color = "#ff00aa";
+                                } else {
+                                    statusTextEl.innerText = "IDLE / PARKED";
+                                    statusTextEl.style.color = "#ffcc00";
+                                }
+                            }
+
+                            if (fullRoutes[id] && fullRoutes[id].length > 0) {
+                                let closestIndex = 0;
+                                let minDistance = Infinity;
+                                for (
+                                    let i = 0;
+                                    i < fullRoutes[id].length;
+                                    i++
+                                ) {
+                                    const pt = L.latLng(
+                                        fullRoutes[id][i][0],
+                                        fullRoutes[id][i][1],
+                                    );
+                                    const dist = currentPos.distanceTo(pt);
+                                    if (dist < minDistance) {
+                                        minDistance = dist;
+                                        closestIndex = i;
+                                    }
+                                }
+                                const remainingRoute =
+                                    fullRoutes[id].slice(closestIndex);
+
+                                // THE GOLDEN LINE: Premium overrides standard Traffic colors with a thicker weight
+                                let routeColor = "#ff00aa";
+                                let routeWeight = 3;
+
+                                if (tierFlag === "PRM") {
+                                    routeColor = "#ffcc00";
+                                    routeWeight = 5;
+                                } else if (statusFlag === "TRAFFIC") {
+                                    routeColor = "#ff3333";
+                                }
+
+                                if (!riderLines[id]) {
+                                    riderLines[id] = L.polyline([], {
+                                        color: routeColor,
+                                        weight: routeWeight,
+                                        dashArray: "6, 8",
+                                        opacity: 0.8,
+                                    }).addTo(map);
+                                } else {
+                                    riderLines[id].setStyle({
+                                        color: routeColor,
+                                        weight: routeWeight,
+                                    });
+                                }
+                                riderLines[id].setLatLngs(remainingRoute);
+                            }
+                        } else if (key === "RALLY") {
+                            const coords = data.trim().split(",");
+                            const isNewState =
+                                orderStates["RALLY"] !== data.trim();
+                            orderStates[key] = data.trim();
+                            if (coords.length === 2) {
+                                const lat = parseFloat(coords[0]);
+                                const lon = parseFloat(coords[1]);
+                                if (isNewState)
+                                    addLog(
+                                        "SYS",
+                                        `QRT Rally Point deployed to ${lat}, ${lon}`,
+                                        "tactical",
+                                    );
+                                if (rallyMarker) {
+                                    rallyMarker.setLatLng([lat, lon]);
+                                } else {
+                                    rallyMarker = L.marker([lat, lon], {
+                                        icon: rallyIcon,
+                                    })
+                                        .addTo(map)
+                                        .bindPopup("QRT Rally Point");
+                                }
+                            }
+                            // FAR CRY AUTODRIVE: Listens to Python's demand calculation to toggle Surge UI
+                        } else if (key === "SURGE_STATE") {
+                            const isSurge = data.trim() === "ON";
+                            const surgeBtn =
+                                document.getElementById("surge-toggle");
+
+                            if (isSurge && !surgeActive) {
+                                surgeActive = true;
+                                surgeBtn.classList.add("active");
+                                addLog(
+                                    "SYS",
+                                    "Demand Spike: AI Activated 1.8x Surge",
+                                    "tactical",
+                                );
+                            } else if (!isSurge && surgeActive) {
+                                surgeActive = false;
+                                surgeBtn.classList.remove("active");
+                                addLog(
+                                    "SYS",
+                                    "Demand Normalized. Surge Deactivated.",
+                                    "tactical",
+                                );
+                            }
+                        } else if (key === "HEATMAP_DATA") {
+                            const pointsStr = data.trim();
+                            if (!pointsStr) return;
+                            const heatPoints = pointsStr.split(";").map((p) => {
+                                const coords = p.split(",");
+                                return [
+                                    parseFloat(coords[0]),
+                                    parseFloat(coords[1]),
+                                    1.0,
+                                ];
+                            });
+
+                            if (heatmapEnabled) {
+                                if (heatLayer) {
+                                    heatLayer.setLatLngs(heatPoints);
+                                } else {
+                                    heatLayer = L.heatLayer(heatPoints, {
+                                        radius: 35,
+                                        blur: 25,
+                                        maxZoom: 15,
+                                        gradient: {
+                                            0.4: "#00ffcc",
+                                            0.6: "#ffcc00",
+                                            0.8: "#ff9900",
+                                            1.0: "#ff00aa",
+                                        },
+                                    }).addTo(map);
+                                }
+                            }
+                        } else if (
+                            key.startsWith("MANUAL-") ||
+                            key.startsWith("AUTO-")
+                        ) {
+                            const cleanData = data.trim();
+                            const isNewState = orderStates[key] !== cleanData;
+                            orderStates[key] = cleanData;
+
+                            const cargoParts = cleanData.split(",");
+                            const cargoType =
+                                cargoParts.length > 2 ? cargoParts[2] : "STD";
+
+                            let dotColor = "#ffcc00";
+                            let logType = "info";
+                            if (cargoType === "MED") {
+                                dotColor = "#ff3366";
+                                logType = "med";
+                            }
+                            if (cargoType === "COLD") {
+                                dotColor = "#00aaff";
+                                logType = "cold";
+                            }
+
+                            if (cleanData.includes("DONE")) {
+                                if (isNewState)
+                                    addLog(
+                                        key,
+                                        `Delivered [${cargoType}].`,
+                                        "success",
+                                    );
+
+                                // THE GHOST BLIP FIX: Force DOM removal before Map removal
+                                if (manualMarkers[key]) {
+                                    manualMarkers[key].remove();
+                                    map.removeLayer(manualMarkers[key]);
+                                    delete manualMarkers[key];
+                                }
+                            } else if (cleanData.includes("CLAIMED")) {
+                                if (isNewState)
+                                    addLog(
+                                        key,
+                                        `Claimed by QRT [${cargoType}].`,
+                                        "warning",
+                                    );
+
+                                if (
+                                    !manualMarkers[key] &&
+                                    cargoParts.length >= 2
+                                ) {
+                                    const targetLat = parseFloat(cargoParts[0]);
+                                    const targetLon = parseFloat(cargoParts[1]);
+                                    manualMarkers[key] = L.circleMarker(
+                                        [targetLat, targetLon],
+                                        { color: dotColor, radius: 8 },
+                                    ).addTo(map);
+                                }
+
+                                if (manualMarkers[key]) {
+                                    manualMarkers[key].setStyle({
+                                        color: "#ff00aa",
+                                    });
+                                    manualMarkers[key].setPopupContent(
+                                        "Rider Approaching!",
+                                    );
+                                }
+                            } else {
+                                if (isNewState) {
+                                    const surgeText = surgeActive
+                                        ? " (SURGE 1.8x)"
+                                        : "";
+                                    addLog(
+                                        key,
+                                        `Order created [${cargoType}]${surgeText}.`,
+                                        logType,
+                                        true, // Passes the flag to render the ETA badge
+                                    );
+                                }
+                                if (
+                                    cargoParts.length >= 2 &&
+                                    !manualMarkers[key]
+                                ) {
+                                    const targetLat = parseFloat(cargoParts[0]);
+                                    const targetLon = parseFloat(cargoParts[1]);
+                                    manualMarkers[key] = L.circleMarker(
+                                        [targetLat, targetLon],
+                                        { color: dotColor, radius: 8 },
+                                    )
+                                        .addTo(map)
+                                        .bindPopup(`Awaiting Rider...`);
+                                }
+                            }
+                        }
+                    });
+                };
+            } catch (error) {
+                console.error("WebSocket blocked:", error);
+                statusEl.innerText = "Error (Run Locally)";
+                statusEl.style.color = "#ff3333";
+            }
+
+            L.DomEvent.disableClickPropagation(
+                document.getElementById("dashboard-ui"),
+            );
+            L.DomEvent.disableClickPropagation(
+                document.getElementById("ledger-ui"),
+            );
+            L.DomEvent.disableClickPropagation(
+                document.getElementById("inspector-ui"),
+            );
+
+            map.on("click", (e) => {
+                manualOrderCount++;
+                const lat = e.latlng.lat.toFixed(5);
+                const lon = e.latlng.lng.toFixed(5);
+                if (ws && ws.readyState === WebSocket.OPEN)
+                    ws.send(
+                        `SET MANUAL-${manualOrderCount} ${lat},${lon},${selectedCargo}\n`,
+                    );
+            });
+
+            map.on("contextmenu", (e) => {
+                const lat = e.latlng.lat.toFixed(5);
+                const lon = e.latlng.lng.toFixed(5);
+                if (ws && ws.readyState === WebSocket.OPEN)
+                    ws.send(`SET RALLY ${lat},${lon}\n`);
+            });
+        </script>
+    </body>
+</html>
