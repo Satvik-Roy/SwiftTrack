@@ -2,6 +2,7 @@ import asyncio
 import math
 import random
 import time
+import signal
 from enum import Enum
 from dataclasses import dataclass
 from typing import Optional, List, Tuple, Dict, Any, Set
@@ -142,7 +143,8 @@ async def send_to_db(message: str) -> None:
     except asyncio.QueueFull:
         # Backpressure: Drop the oldest packet, append the new fresh packet 
         try:
-            TELEMETRY_QUEUE.get_nowait()
+            _ = TELEMETRY_QUEUE.get_nowait()
+            TELEMETRY_QUEUE.task_done()  # Crucial to structurally balance join() tasks
         except asyncio.QueueEmpty:
             pass
         try:
@@ -154,19 +156,36 @@ async def send_to_db(message: str) -> None:
 async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
     """Dedicated background task extracting from the queue and streaming to C++."""
     while True:
-        message = await queue.get()
         try:
-            # Reconnection occurs per command as C++ currently terminates sockets post-read.
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=1.0)
-            writer.write(message.encode())
-            await writer.drain()
-            await asyncio.wait_for(reader.read(1024), timeout=1.0)
-            writer.close()
-            await writer.wait_closed()
-        except asyncio.TimeoutError:
-            print(f"[FLUSHER ERROR] Connection timeout while sending telemetry.")
-        except OSError as e:
-            print(f"[FLUSHER ERROR] OS connection error: {e}")
+            message = await queue.get()
+            writer = None
+            try:
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=1.0)
+                writer.write(message.encode())
+                await writer.drain()
+                await asyncio.wait_for(reader.read(1024), timeout=1.0)
+            except asyncio.TimeoutError:
+                print(f"[FLUSHER ERROR] Connection timeout while sending telemetry.")
+            except OSError as e:
+                print(f"[FLUSHER ERROR] OS connection error: {e}")
+            except asyncio.CancelledError:
+                if writer:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if writer:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+                queue.task_done()
+        except asyncio.CancelledError:
+            raise
 
 
 async def fetch_global_state() -> GlobalState:
@@ -184,7 +203,6 @@ async def fetch_global_state() -> GlobalState:
                     break
                 data += chunk
         except asyncio.TimeoutError:
-            # End of stream chunking via timeout if server keeps socket open
             pass
         finally:
             writer.close()
@@ -226,7 +244,6 @@ async def fetch_global_state() -> GlobalState:
     except asyncio.TimeoutError:
         print("[DB ERROR] Timeout connecting to database for GET_ALL")
     except OSError as e:
-        # Avoid spamming massive generic errors if DB is just down temporarily
         print(f"[DB ERROR] Global state fetch OS error: {e}")
     return state
 
@@ -259,7 +276,6 @@ async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start
                         return coords, duration
                     else:
                         print(f"[OSRM ERROR] OSRM returned non-Ok code: {data.get('code')}")
-                        # Usually indicates logical routing error (e.g. NoRoute on ocean) rather than API overload
                 else:
                     print(f"[OSRM ERROR] Bad response status {response.status}")
                     OSRM_CIRCUIT_BREAKER.record_failure()
@@ -270,7 +286,6 @@ async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start
             print(f"[OSRM ERROR] Client error fetching route: {e}")
             OSRM_CIRCUIT_BREAKER.record_failure()
     else:
-        # Silently bypass HTTP requests while Open
         pass
 
     # Fallback to straight-line euclidian distance
@@ -326,8 +341,7 @@ class Rider:
     async def drive_route(self, route_coords: List[List[float]], is_premium: bool = False, tier_override: Optional[str] = None) -> None:
         self.current_lat, self.current_lon = route_coords[0][1], route_coords[0][0]
         route_string = ";".join([f"{wp[1]:.5f},{wp[0]:.5f}" for wp in route_coords])
-        send_to_db_task = asyncio.create_task(send_to_db(f"SET R-{self.rider_id}_route {route_string}\n"))
-        # Using a background task slightly defers execution, but since send_to_db is purely synchronous memory queuing, we can technically just await it trivially.
+        
         await send_to_db(f"SET R-{self.rider_id}_route {route_string}\n")
 
         base_sleep = 0.05 if is_premium else 0.1
@@ -405,7 +419,7 @@ class Rider:
                 await asyncio.sleep(1)
                 continue
 
-            # --- THE BACKPACK LOGIC (Manual & Auto Swarm) ---
+            # --- THE BACKPACK LOGIC ---
             backpack: List[DeliveryOrder] = []
             all_orders = list(state.unclaimed_grid.orders.values()) 
             
@@ -435,24 +449,7 @@ class Rider:
                             await send_to_db(
                                 f"SET {nearby_order.id} {nearby_order.lat:.5f},{nearby_order.lon:.5f},{nearby_order.cargo},CLAIMED\n"
                             )
-                            # Control batch limits efficiently
                             break 
-
-            elif not self.is_qrt:
-                # 3. SWARM BLIPS: Generate an ambient Ghost Order so the rider isn't invisible
-                auto_id = f"AUTO-{self.rider_id}-{random.randint(100, 999)}"
-                auto_lat, auto_lon = get_valid_land_coord()
-                new_order = DeliveryOrder(id=auto_id, lat=auto_lat, lon=auto_lon, cargo="STD")
-                state.unclaimed_grid.add_order(new_order)
-                
-                # Broadcast creation to the map
-                await send_to_db(f"SET {auto_id} {auto_lat:.5f},{auto_lon:.5f},STD\n")
-                await asyncio.sleep(0.5)
-                
-                state.unclaimed_grid.remove_order(auto_id)
-                await send_to_db(f"SET {auto_id} {auto_lat:.5f},{auto_lon:.5f},STD,CLAIMED\n")
-
-                backpack.append(new_order)
 
             # --- ROUTE TO HUB ---
             route_to_hub = []
@@ -522,11 +519,6 @@ async def simulate_heatmap() -> None:
         primary_hotzone = active_centers[0]
         await send_to_db(f"SET HOTZONE {primary_hotzone[0]:.5f},{primary_hotzone[1]:.5f}\n")
 
-        if len(active_centers) > 1:
-            await send_to_db("SET SURGE_STATE ON\n")
-        else:
-            await send_to_db("SET SURGE_STATE OFF\n")
-
         for center in active_centers:
             for _ in range(40):
                 lat = random.gauss(center[0], 0.008)
@@ -535,6 +527,30 @@ async def simulate_heatmap() -> None:
         heatmap_str = ";".join(points)
         await send_to_db(f"SET HEATMAP_DATA {heatmap_str}\n")
         await asyncio.sleep(15)
+
+
+async def demand_predictor_loop() -> None:
+    density_threshold = 2
+    
+    while True:
+        await asyncio.sleep(random.uniform(5.0, 10.0))
+        
+        auto_id = f"AUTO-SYS-{random.randint(1000, 9999)}"
+        auto_lat, auto_lon = get_valid_land_coord()
+        await send_to_db(f"SET {auto_id} {auto_lat:.5f},{auto_lon:.5f},STD\n")
+        
+        state = await fetch_global_state()
+        
+        surge_active = False
+        for cell, orders in state.unclaimed_grid.grid.items():
+            if len(orders) >= density_threshold:
+                surge_active = True
+                break
+                
+        if surge_active:
+            await send_to_db('SET SURGE_STATE {"active": true, "multiplier": 1.8}\n')
+        else:
+            await send_to_db('SET SURGE_STATE {"active": false, "multiplier": 1.0}\n')
 
 
 async def main() -> None:
@@ -546,26 +562,65 @@ async def main() -> None:
     ROUTE_CACHE_LOCK = asyncio.Lock()
     TELEMETRY_QUEUE = asyncio.Queue(maxsize=10000)
 
-    async with aiohttp.ClientSession() as session:
-        active_riders = []
-        for i in range(1, 16):
-            active_riders.append(Rider(rider_id=i, is_qrt=False))
-        for i in range(16, 21):
-            active_riders.append(Rider(rider_id=i, is_qrt=True))
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    
+    def signal_handler():
+        print("\n🛑 Received termination signal! Commencing graceful shutdown...")
+        if main_task and not main_task.done():
+            main_task.cancel()
+            
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, signal_handler)
 
-        tasks = []
-        for rider in active_riders:
-            tasks.append(asyncio.create_task(rider.update_loop(session)))
-        
-        tasks.append(asyncio.create_task(simulate_heatmap()))
-        tasks.append(asyncio.create_task(telemetry_flusher(TELEMETRY_QUEUE)))
-        
-        while True:
-            await asyncio.sleep(1)
+    try:
+        async with aiohttp.ClientSession() as session:
+            active_riders = []
+            for i in range(1, 16):
+                active_riders.append(Rider(rider_id=i, is_qrt=False))
+            for i in range(16, 21):
+                active_riders.append(Rider(rider_id=i, is_qrt=True))
+
+            background_tasks = []
+            for rider in active_riders:
+                background_tasks.append(asyncio.create_task(rider.update_loop(session)))
+            
+            background_tasks.append(asyncio.create_task(simulate_heatmap()))
+            background_tasks.append(asyncio.create_task(demand_predictor_loop()))
+            
+            flusher_task = asyncio.create_task(telemetry_flusher(TELEMETRY_QUEUE))
+            
+            try:
+                while True:
+                    await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                print("\n🛑 Halting Rider tasks & Predictor loop...")
+                for task in background_tasks:
+                    task.cancel()
+                
+                await asyncio.gather(*background_tasks, return_exceptions=True)
+                
+                print("⏳ Draining telemetry buffer... (preventing zombie packets)")
+                if TELEMETRY_QUEUE:
+                    try:
+                        await asyncio.wait_for(TELEMETRY_QUEUE.join(), timeout=3.0)
+                    except asyncio.TimeoutError:
+                        print("⚠️ Telemetry queue drain timed out.")
+                
+                flusher_task.cancel()
+                try:
+                    await flusher_task
+                except asyncio.CancelledError:
+                    pass
+                
+                print("🔌 Closing network sessions seamlessly.")
+                raise # Allows async context manager to cleanly teardown aiohttp session
+    except asyncio.CancelledError:
+        print("✅ Shutdown complete.")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n🛑 Shutting down Command Center...")
+        pass
