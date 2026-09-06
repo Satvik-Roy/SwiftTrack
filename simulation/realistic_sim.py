@@ -1,6 +1,8 @@
 import asyncio
 import math
 import random
+import time
+from enum import Enum
 from dataclasses import dataclass
 from typing import Optional, List, Tuple, Dict, Any, Set
 
@@ -27,6 +29,54 @@ LOGISTICS_NODES = {
 # --- THE OSRM RATE LIMIT FIX ---
 ROUTE_CACHE: cachetools.LRUCache = cachetools.LRUCache(maxsize=5000)
 ROUTE_CACHE_LOCK: Optional[asyncio.Lock] = None
+TELEMETRY_QUEUE: Optional["asyncio.Queue[str]"] = None
+
+
+class CircuitState(Enum):
+    CLOSED = 1
+    OPEN = 2
+    HALF_OPEN = 3
+
+
+class CircuitBreaker:
+    def __init__(self, failure_threshold: int = 3, recovery_timeout: float = 60.0) -> None:
+        self.state = CircuitState.CLOSED
+        self.failure_threshold = failure_threshold
+        self.recovery_timeout = recovery_timeout
+        self.failure_count = 0
+        self.last_failure_time = 0.0
+        self.half_open_inflight = False
+
+    def can_execute(self) -> bool:
+        if self.state == CircuitState.CLOSED:
+            return True
+        if self.state == CircuitState.OPEN:
+            if time.time() - self.last_failure_time >= self.recovery_timeout:
+                self.state = CircuitState.HALF_OPEN
+                self.half_open_inflight = True
+                return True
+            return False
+        if self.state == CircuitState.HALF_OPEN:
+            if not self.half_open_inflight:
+                self.half_open_inflight = True
+                return True
+            return False
+        return False
+
+    def record_success(self) -> None:
+        self.failure_count = 0
+        self.state = CircuitState.CLOSED
+        self.half_open_inflight = False
+
+    def record_failure(self) -> None:
+        self.failure_count += 1
+        self.last_failure_time = time.time()
+        if self.failure_count >= self.failure_threshold or self.state == CircuitState.HALF_OPEN:
+            self.state = CircuitState.OPEN
+            self.half_open_inflight = False
+
+
+OSRM_CIRCUIT_BREAKER = CircuitBreaker(failure_threshold=3, recovery_timeout=60.0)
 
 
 @dataclass
@@ -84,17 +134,39 @@ class GlobalState:
 
 
 async def send_to_db(message: str) -> None:
+    """Enqueues a message for the asynchronous telemetry flusher to process."""
+    if TELEMETRY_QUEUE is None:
+        return
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=1.0)
-        writer.write(message.encode())
-        await writer.drain()
-        await asyncio.wait_for(reader.read(1024), timeout=1.0)
-        writer.close()
-        await writer.wait_closed()
-    except asyncio.TimeoutError:
-        print(f"[DB ERROR] Connection timeout while sending message: {message.strip()}")
-    except OSError as e:
-        print(f"[DB ERROR] OS connection error: {e}")
+        TELEMETRY_QUEUE.put_nowait(message)
+    except asyncio.QueueFull:
+        # Backpressure: Drop the oldest packet, append the new fresh packet 
+        try:
+            TELEMETRY_QUEUE.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            TELEMETRY_QUEUE.put_nowait(message)
+        except asyncio.QueueFull:
+            pass
+
+
+async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
+    """Dedicated background task extracting from the queue and streaming to C++."""
+    while True:
+        message = await queue.get()
+        try:
+            # Reconnection occurs per command as C++ currently terminates sockets post-read.
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=1.0)
+            writer.write(message.encode())
+            await writer.drain()
+            await asyncio.wait_for(reader.read(1024), timeout=1.0)
+            writer.close()
+            await writer.wait_closed()
+        except asyncio.TimeoutError:
+            print(f"[FLUSHER ERROR] Connection timeout while sending telemetry.")
+        except OSError as e:
+            print(f"[FLUSHER ERROR] OS connection error: {e}")
 
 
 async def fetch_global_state() -> GlobalState:
@@ -168,26 +240,38 @@ async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start
                 cached = ROUTE_CACHE[cache_key]
                 return cached["route"], cached["duration"]
 
-    url = f"http://router.project-osrm.org/route/v1/driving/{start_lon},{start_lat};{end_lon},{end_lat}?overview=full&geometries=geojson"
-    try:
-        async with session.get(url, timeout=3.0) as response:
-            if response.status == 200:
-                data = await response.json()
-                if data.get("code") == "Ok":
-                    route = data["routes"][0]
-                    coords = route["geometry"]["coordinates"]
-                    duration = route["duration"]
+    if OSRM_CIRCUIT_BREAKER.can_execute():
+        url = f"http://router.project-osrm.org/route/v1/driving/{start_lon},{start_lat};{end_lon},{end_lat}?overview=full&geometries=geojson"
+        try:
+            async with session.get(url, timeout=3.0) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if data.get("code") == "Ok":
+                        route = data["routes"][0]
+                        coords = route["geometry"]["coordinates"]
+                        duration = route["duration"]
 
-                    if ROUTE_CACHE_LOCK:
-                        async with ROUTE_CACHE_LOCK:
-                            ROUTE_CACHE[cache_key] = {"route": coords, "duration": duration}
-                    return coords, duration
-            else:
-                print(f"[OSRM ERROR] Bad response status {response.status}")
-    except asyncio.TimeoutError:
-        print(f"[OSRM ERROR] Connection timeout for route {start_lat},{start_lon} to {end_lat},{end_lon}")
-    except aiohttp.ClientError as e:
-        print(f"[OSRM ERROR] Client error fetching route: {e}")
+                        if ROUTE_CACHE_LOCK:
+                            async with ROUTE_CACHE_LOCK:
+                                ROUTE_CACHE[cache_key] = {"route": coords, "duration": duration}
+                                
+                        OSRM_CIRCUIT_BREAKER.record_success()
+                        return coords, duration
+                    else:
+                        print(f"[OSRM ERROR] OSRM returned non-Ok code: {data.get('code')}")
+                        # Usually indicates logical routing error (e.g. NoRoute on ocean) rather than API overload
+                else:
+                    print(f"[OSRM ERROR] Bad response status {response.status}")
+                    OSRM_CIRCUIT_BREAKER.record_failure()
+        except asyncio.TimeoutError:
+            print(f"[OSRM ERROR] Connection timeout for route {start_lat},{start_lon} to {end_lat},{end_lon}")
+            OSRM_CIRCUIT_BREAKER.record_failure()
+        except aiohttp.ClientError as e:
+            print(f"[OSRM ERROR] Client error fetching route: {e}")
+            OSRM_CIRCUIT_BREAKER.record_failure()
+    else:
+        # Silently bypass HTTP requests while Open
+        pass
 
     # Fallback to straight-line euclidian distance
     dist = math.sqrt((end_lat - start_lat) ** 2 + (end_lon - start_lon) ** 2)
@@ -242,6 +326,8 @@ class Rider:
     async def drive_route(self, route_coords: List[List[float]], is_premium: bool = False, tier_override: Optional[str] = None) -> None:
         self.current_lat, self.current_lon = route_coords[0][1], route_coords[0][0]
         route_string = ";".join([f"{wp[1]:.5f},{wp[0]:.5f}" for wp in route_coords])
+        send_to_db_task = asyncio.create_task(send_to_db(f"SET R-{self.rider_id}_route {route_string}\n"))
+        # Using a background task slightly defers execution, but since send_to_db is purely synchronous memory queuing, we can technically just await it trivially.
         await send_to_db(f"SET R-{self.rider_id}_route {route_string}\n")
 
         base_sleep = 0.05 if is_premium else 0.1
@@ -456,8 +542,9 @@ async def main() -> None:
     print("🔥 Igniting Predictive Demand Engine & AI Rebalancer...")
     print("🚧 Smart Choke-Point Routing Active...")
     
-    global ROUTE_CACHE_LOCK
+    global ROUTE_CACHE_LOCK, TELEMETRY_QUEUE
     ROUTE_CACHE_LOCK = asyncio.Lock()
+    TELEMETRY_QUEUE = asyncio.Queue(maxsize=10000)
 
     async with aiohttp.ClientSession() as session:
         active_riders = []
@@ -471,6 +558,7 @@ async def main() -> None:
             tasks.append(asyncio.create_task(rider.update_loop(session)))
         
         tasks.append(asyncio.create_task(simulate_heatmap()))
+        tasks.append(asyncio.create_task(telemetry_flusher(TELEMETRY_QUEUE)))
         
         while True:
             await asyncio.sleep(1)
