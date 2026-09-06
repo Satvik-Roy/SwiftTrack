@@ -8,6 +8,7 @@
 #include <vector>
 #include <unordered_map>
 #include <fcntl.h>
+#include <algorithm> // For std::remove
 #include "KVStore.h"
 
 // Convert File Descriptor flags to non-blocking
@@ -17,14 +18,22 @@ int set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-
-void process_command(const std::string& message, int client_fd, KVStore& engine) {
+void process_command(const std::string& message, int client_fd, KVStore& engine, std::vector<int>& subscribers) {
     size_t first_space = message.find(" ");
     
     if (first_space == std::string::npos) {
         if (message == "GET_ALL") {
             std::string result = engine.get_all() + "\n";
-            send(client_fd, result.c_str(), result.length(), 0);
+            // MSG_NOSIGNAL prevents Linux SIGPIPE termination on broken network pipes
+            send(client_fd, result.c_str(), result.length(), MSG_NOSIGNAL);
+        }
+        else if (message == "SUBSCRIBE") {
+            // Register socket for push events
+            if (std::find(subscribers.begin(), subscribers.end(), client_fd) == subscribers.end()) {
+                subscribers.push_back(client_fd);
+            }
+            send(client_fd, "OK\n", 3, MSG_NOSIGNAL);
+            std::cout << "📡 [PUB/SUB] Client " << client_fd << " registered to live data hose.\n";
         }
         return;
     }
@@ -38,17 +47,25 @@ void process_command(const std::string& message, int client_fd, KVStore& engine)
             std::string key = message.substr(first_space + 1, second_space - first_space - 1);
             std::string value = message.substr(second_space + 1);
             
+            // 1. Commit the physics state to memory and thread offload for disk writes
             engine.set(key, value);
-            send(client_fd, "OK\n", 3, 0);
+            send(client_fd, "OK\n", 3, MSG_NOSIGNAL);
+
+            // 2. Telemetry Fan-out (The Pub/Sub Broadcast)
+            std::string pub_msg = "SET " + key + " " + value + "\n";
+            for (int sub_fd : subscribers) {
+                // Sent non-blocking. If a subscriber is frozen and OS buffer fills up,
+                // send() returns -1 enabling backpressure drops (Rule #2). It won't freeze the DB.
+                send(sub_fd, pub_msg.c_str(), pub_msg.length(), MSG_NOSIGNAL);
+            }
         }
     }
     else if (command == "GET") {
         std::string key = message.substr(first_space + 1);
         std::string result = engine.get(key) + "\n";
-        send(client_fd, result.c_str(), result.length(), 0);
+        send(client_fd, result.c_str(), result.length(), MSG_NOSIGNAL);
     }
 }
-
 
 int main() {
     KVStore engine;
@@ -80,13 +97,16 @@ int main() {
         return 1;
     }
 
-    std::cout << "Engine is listening on Port 8080 (Epoll/Poll Event Loop Mode)...\n";
+    std::cout << "Engine is listening on Port 8080 (Epoll/Poll Event Loop Mode with Pub/Sub)...\n";
 
     std::vector<struct pollfd> pollfds;
     pollfds.push_back({server_fd, POLLIN, 0});
     
     // TCP streams often fragment data midway; we track independent buffers per connection!
     std::unordered_map<int, std::string> client_buffers;
+    
+    // Pub/Sub Broadcast List
+    std::vector<int> subscribers;
 
     while (true) {
         int ret = poll(pollfds.data(), pollfds.size(), -1);
@@ -112,9 +132,11 @@ int main() {
                     char buffer[4096];
                     ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer));
 
+                    // Housekeeping & Disconnection Cleanup
                     if (bytes_read <= 0) {
                         close(client_fd);
                         client_buffers.erase(client_fd);
+                        subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), client_fd), subscribers.end());
                         pollfds.erase(pollfds.begin() + i);
                         continue; 
                     } else {
@@ -131,15 +153,17 @@ int main() {
                             }
                             
                             if (!command_line.empty()) {
-                                process_command(command_line, client_fd, engine);
+                                process_command(command_line, client_fd, engine, subscribers);
                             }
                         }
                         i++; // Shift to evaluating ensuing polling index
                     }
                 }
             } else if (pollfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                // Hard Linux OS socket interrupt cleanup
                 close(pollfds[i].fd);
                 client_buffers.erase(pollfds[i].fd);
+                subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), pollfds[i].fd), subscribers.end());
                 pollfds.erase(pollfds.begin() + i);
             } else {
                 i++;
