@@ -3,40 +3,77 @@
 #include <iostream>
 #include <sstream>
 
+KVStore::KVStore() : stop_flusher(false), operation_count(0) {
+    disk_flusher_thread = std::thread(&KVStore::disk_flusher, this);
+}
+
+KVStore::~KVStore() {
+    {
+        std::lock_guard<std::mutex> lock(queue_mtx);
+        stop_flusher = true;
+    }
+    queue_cv.notify_all();
+    if (disk_flusher_thread.joinable()) {
+        disk_flusher_thread.join();
+    }
+}
+
+void KVStore::disk_flusher() {
+    while (true) {
+        std::unique_lock<std::mutex> lock(queue_mtx);
+        queue_cv.wait(lock, [this] { return stop_flusher || !wal_queue.empty(); });
+
+        if (stop_flusher && wal_queue.empty()) {
+            break;
+        }
+
+        WriteOperation op = wal_queue.front();
+        wal_queue.pop();
+        lock.unlock(); 
+
+        std::ofstream backup_file("ledger.txt", std::ios::app);
+        if (backup_file.is_open()) {
+            backup_file << "SET " << op.key << " " << op.value << "\n";
+            backup_file.close();
+        }
+
+        operation_count++;
+        if (operation_count >= 100) {
+            compact_log(); 
+            operation_count = 0; 
+        }
+    }
+}
+
 void KVStore::set(const std::string& key, const std::string& value) {
-    std::lock_guard<std::mutex> lock(mtx);
-
-    store[key] = value;
-
-    // Append to the backup file
-    std::ofstream backup_file("ledger.txt", std::ios::app);
-    if (backup_file.is_open()) {
-        backup_file << "SET " << key << " " << value << "\n";
-        backup_file.close();
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        store[key] = value;
     }
 
-
-    operation_count++;
-        if (operation_count >= 100) {
-            compact_log(); // Call the cleanup crew!
-            operation_count = 0; // Reset the counter
-        }
+    {
+        std::lock_guard<std::mutex> lock(queue_mtx);
+        wal_queue.push({key, value});
+    }
+    queue_cv.notify_one();
 }
 
 void KVStore::compact_log() {
-    // 1. Create a temporary new file
     std::ofstream temp_file("ledger_temp.txt");
 
-    // 2. Write the exact current state of the RAM whiteboard
-    for (const auto& pair : store) {
+    // Copy RAM state quickly to avoid blocking disk I/O on the main database mtx
+    std::unordered_map<std::string, std::string> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        snapshot = store;
+    }
+
+    for (const auto& pair : snapshot) {
         temp_file << "SET " << pair.first << " " << pair.second << "\n";
     }
     temp_file.close();
 
-    // 3. Delete the old bulky file, rename the new tiny file.
-    // (std::rename is an atomic OS operation, so it's perfectly safe!)
     std::rename("ledger_temp.txt", "ledger.txt");
-
     std::cout << "🧹 [SYSTEM] Log compacted. State saved.\n";
 }
 
@@ -47,10 +84,10 @@ std::string KVStore::get(const std::string& key) {
     }
     return "NOT_FOUND";
 }
+
 void KVStore::load_from_disk() {
     std::ifstream backup_file("ledger.txt");
 
-    // If the file doesn't exist yet (first time booting), just return silently
     if (!backup_file.is_open()) {
         return;
     }
@@ -58,17 +95,20 @@ void KVStore::load_from_disk() {
     std::string line;
     int count = 0;
 
-    // Read the file line by line
+    // Use delimiter splitting to support JSON values identically to main.cpp parser
     while (std::getline(backup_file, line)) {
-        std::istringstream iss(line);
-        std::string command, key, value;
-
-        iss >> command >> key >> value;
-
-        // Only process valid SET commands
-        if (command == "SET") {
-            store[key] = value; // Put it straight into RAM (don't call set() or it writes a duplicate to the file!)
-            count++;
+        size_t first_space = line.find(" ");
+        if (first_space != std::string::npos) {
+            std::string command = line.substr(0, first_space);
+            if (command == "SET") {
+                size_t second_space = line.find(" ", first_space + 1);
+                if (second_space != std::string::npos) {
+                    std::string key = line.substr(first_space + 1, second_space - first_space - 1);
+                    std::string value = line.substr(second_space + 1);
+                    store[key] = value;
+                    count++;
+                }
+            }
         }
     }
 
@@ -77,18 +117,13 @@ void KVStore::load_from_disk() {
 }
 
 std::string KVStore::get_all() {
-    // Lock the door! We are reading.
     std::lock_guard<std::mutex> lock(mtx);
-
     std::string result = "";
     for (const auto& pair : store) {
-
         result += pair.first + " " + pair.second + "|";
     }
-
     if (!result.empty()) {
         result.pop_back();
     }
-
     return result;
 }

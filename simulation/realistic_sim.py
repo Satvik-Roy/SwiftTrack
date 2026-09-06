@@ -155,37 +155,48 @@ async def send_to_db(message: str) -> None:
 
 async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
     """Dedicated background task extracting from the queue and streaming to C++."""
-    while True:
-        try:
+    reader = None
+    writer = None
+    try:
+        while True:
             message = await queue.get()
-            writer = None
+            
+            if writer is None or writer.is_closing():
+                try:
+                    reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=2.0)
+                except Exception as e:
+                    print(f"[FLUSHER] Reconnect failed: {e}")
+                    queue.task_done()
+                    await asyncio.sleep(1)
+                    continue
+
             try:
-                reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=1.0)
                 writer.write(message.encode())
                 await writer.drain()
-                await asyncio.wait_for(reader.read(1024), timeout=1.0)
-            except asyncio.TimeoutError:
-                print(f"[FLUSHER ERROR] Connection timeout while sending telemetry.")
-            except OSError as e:
-                print(f"[FLUSHER ERROR] OS connection error: {e}")
-            except asyncio.CancelledError:
+                
+                resp = await asyncio.wait_for(reader.read(1024), timeout=1.0)
+                if not resp:
+                    writer.close()
+                    await writer.wait_closed()
+            except (asyncio.TimeoutError, OSError) as e:
+                print(f"[FLUSHER ERROR] Resetting connection: {e}")
                 if writer:
+                    writer.close()
                     try:
-                        writer.close()
                         await writer.wait_closed()
                     except Exception:
                         pass
-                raise
+                writer = None
             finally:
-                if writer:
-                    try:
-                        writer.close()
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
                 queue.task_done()
-        except asyncio.CancelledError:
-            raise
+    except asyncio.CancelledError:
+        if writer:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+        raise
 
 
 async def fetch_global_state() -> GlobalState:
@@ -614,7 +625,7 @@ async def main() -> None:
                     pass
                 
                 print("🔌 Closing network sessions seamlessly.")
-                raise # Allows async context manager to cleanly teardown aiohttp session
+                raise 
     except asyncio.CancelledError:
         print("✅ Shutdown complete.")
 
