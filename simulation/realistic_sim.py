@@ -2,9 +2,10 @@ import asyncio
 import math
 import random
 from dataclasses import dataclass
-from typing import Optional, List, Tuple, Dict, Any
+from typing import Optional, List, Tuple, Dict, Any, Set
 
 import aiohttp
+import cachetools
 
 HOST = "127.0.0.1"
 PORT = 8080
@@ -24,19 +25,8 @@ LOGISTICS_NODES = {
 }
 
 # --- THE OSRM RATE LIMIT FIX ---
-ROUTE_CACHE: Dict[str, Dict[str, Any]] = {}
-
-
-@dataclass
-class GlobalState:
-    order_id: Optional[str] = None
-    order_lat: Optional[float] = None
-    order_lon: Optional[float] = None
-    cargo_type: Optional[str] = None
-    rally_lat: Optional[float] = None
-    rally_lon: Optional[float] = None
-    hotzone_lat: Optional[float] = None
-    hotzone_lon: Optional[float] = None
+ROUTE_CACHE: cachetools.LRUCache = cachetools.LRUCache(maxsize=5000)
+ROUTE_CACHE_LOCK: Optional[asyncio.Lock] = None
 
 
 @dataclass
@@ -45,6 +35,52 @@ class DeliveryOrder:
     lat: float
     lon: float
     cargo: str
+
+
+class SpatialGrid:
+    def __init__(self) -> None:
+        self.grid: Dict[Tuple[int, int], Set[str]] = {}
+        self.orders: Dict[str, DeliveryOrder] = {}
+
+    def _get_cell(self, lat: float, lon: float) -> Tuple[int, int]:
+        return (int(lat * 100), int(lon * 100))
+
+    def add_order(self, order: DeliveryOrder) -> None:
+        cell = self._get_cell(order.lat, order.lon)
+        if cell not in self.grid:
+            self.grid[cell] = set()
+        self.grid[cell].add(order.id)
+        self.orders[order.id] = order
+
+    def remove_order(self, order_id: str) -> None:
+        if order_id in self.orders:
+            order = self.orders[order_id]
+            cell = self._get_cell(order.lat, order.lon)
+            if cell in self.grid:
+                self.grid[cell].discard(order_id)
+                if not self.grid[cell]:
+                    del self.grid[cell]
+            del self.orders[order_id]
+
+    def get_nearby_orders(self, lat: float, lon: float) -> List[DeliveryOrder]:
+        center_cell = self._get_cell(lat, lon)
+        nearby = []
+        for dlat in [-1, 0, 1]:
+            for dlon in [-1, 0, 1]:
+                cell = (center_cell[0] + dlat, center_cell[1] + dlon)
+                if cell in self.grid:
+                    for order_id in self.grid[cell]:
+                        nearby.append(self.orders[order_id])
+        return nearby
+
+
+@dataclass
+class GlobalState:
+    unclaimed_grid: SpatialGrid
+    rally_lat: Optional[float] = None
+    rally_lon: Optional[float] = None
+    hotzone_lat: Optional[float] = None
+    hotzone_lon: Optional[float] = None
 
 
 async def send_to_db(message: str) -> None:
@@ -62,7 +98,7 @@ async def send_to_db(message: str) -> None:
 
 
 async def fetch_global_state() -> GlobalState:
-    state = GlobalState()
+    state = GlobalState(unclaimed_grid=SpatialGrid())
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=0.5)
         writer.write(b"GET_ALL\n")
@@ -88,20 +124,19 @@ async def fetch_global_state() -> GlobalState:
         for entry in entries:
             parts = entry.split(" ")
             if len(parts) >= 2:
-                if parts[0].startswith("MANUAL-"):
+                if parts[0].startswith("MANUAL-") or parts[0].startswith("AUTO-"):
                     order_id = parts[0]
                     data_str = parts[1].strip()
 
                     if "CLAIMED" not in data_str and "DONE" not in data_str:
                         coords = data_str.split(",")
                         if len(coords) >= 2:
-                            await send_to_db(f"SET {order_id} {data_str},CLAIMED\n")
-                            state.order_id = order_id
-                            state.order_lat = float(coords[0])
-                            state.order_lon = float(coords[1])
-                            state.cargo_type = (
-                                coords[2] if len(coords) > 2 else "STD"
-                            )
+                            state.unclaimed_grid.add_order(DeliveryOrder(
+                                id=order_id,
+                                lat=float(coords[0]),
+                                lon=float(coords[1]),
+                                cargo=coords[2] if len(coords) > 2 else "STD"
+                            ))
 
                 elif parts[0] == "RALLY":
                     coords_str = parts[1].strip()
@@ -126,8 +161,12 @@ async def fetch_global_state() -> GlobalState:
 
 async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start_lon: float, end_lat: float, end_lon: float) -> Tuple[List[List[float]], float]:
     cache_key = f"{start_lat:.3f},{start_lon:.3f}-{end_lat:.3f},{end_lon:.3f}"
-    if cache_key in ROUTE_CACHE:
-        return ROUTE_CACHE[cache_key]["route"], ROUTE_CACHE[cache_key]["duration"]
+    
+    if ROUTE_CACHE_LOCK:
+        async with ROUTE_CACHE_LOCK:
+            if cache_key in ROUTE_CACHE:
+                cached = ROUTE_CACHE[cache_key]
+                return cached["route"], cached["duration"]
 
     url = f"http://router.project-osrm.org/route/v1/driving/{start_lon},{start_lat};{end_lon},{end_lat}?overview=full&geometries=geojson"
     try:
@@ -139,7 +178,9 @@ async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start
                     coords = route["geometry"]["coordinates"]
                     duration = route["duration"]
 
-                    ROUTE_CACHE[cache_key] = {"route": coords, "duration": duration}
+                    if ROUTE_CACHE_LOCK:
+                        async with ROUTE_CACHE_LOCK:
+                            ROUTE_CACHE[cache_key] = {"route": coords, "duration": duration}
                     return coords, duration
             else:
                 print(f"[OSRM ERROR] Bad response status {response.status}")
@@ -250,7 +291,7 @@ class Rider:
             state: GlobalState = await fetch_global_state()
 
             # --- QRT PRE-POSITIONING ---
-            if self.is_qrt and state.order_id is None:
+            if self.is_qrt and len(state.unclaimed_grid.orders) == 0:
                 rally_lat, rally_lon = state.rally_lat, state.rally_lon
 
                 if rally_lat is not None and rally_lon is not None:
@@ -269,8 +310,8 @@ class Rider:
                         session, self.current_lat, self.current_lon, target_lat, target_lon
                     )
                     if route_to_rally:
-                        await self.drive_route(route_to_rally, False, "QRT")
-                        await send_to_db(f"SET R-{self.rider_id}_route CLEAR\n")
+                         await self.drive_route(route_to_rally, False, "QRT")
+                         await send_to_db(f"SET R-{self.rider_id}_route CLEAR\n")
 
                 await send_to_db(
                     f"SET R-{self.rider_id}_loc {self.current_lat:.5f},{self.current_lon:.5f},IDLE,QRT\n"
@@ -280,61 +321,52 @@ class Rider:
 
             # --- THE BACKPACK LOGIC (Manual & Auto Swarm) ---
             backpack: List[DeliveryOrder] = []
+            all_orders = list(state.unclaimed_grid.orders.values()) 
+            
+            manual_orders = [o for o in all_orders if o.id.startswith("MANUAL-")]
+            target_orders = manual_orders if manual_orders else all_orders
 
-            if state.order_id is not None and state.order_lat is not None and state.order_lon is not None and state.cargo_type is not None:
-                # 1. Claim Manual Order
-                backpack.append(
-                    DeliveryOrder(
-                        id=state.order_id,
-                        lat=state.order_lat,
-                        lon=state.order_lon,
-                        cargo=state.cargo_type,
-                    )
-                )
-                await send_to_db(
-                    f"SET {state.order_id} {state.order_lat},{state.order_lon},{state.cargo_type},CLAIMED\n"
-                )
+            if target_orders:
+                # 1. Claim primary order
+                primary_order = random.choice(target_orders)
+                await send_to_db(f"SET {primary_order.id} {primary_order.lat:.5f},{primary_order.lon:.5f},{primary_order.cargo},CLAIMED\n")
+                backpack.append(primary_order)
 
                 # 2. Wait for Proximity Batching
                 await asyncio.sleep(1.5)
                 new_state = await fetch_global_state()
-                if (
-                    new_state.order_id is not None
-                    and new_state.order_lat is not None
-                    and new_state.order_lon is not None
-                    and new_state.cargo_type is not None
-                    and new_state.order_id != state.order_id
-                ):
-                    dist_between_orders = math.sqrt(
-                        (state.order_lat - new_state.order_lat) ** 2
-                        + (state.order_lon - new_state.order_lon) ** 2
-                    )
-                    if dist_between_orders < 0.015:
-                        backpack.append(
-                            DeliveryOrder(
-                                id=new_state.order_id,
-                                lat=new_state.order_lat,
-                                lon=new_state.order_lon,
-                                cargo=new_state.cargo_type,
+
+                nearby_orders = new_state.unclaimed_grid.get_nearby_orders(primary_order.lat, primary_order.lon)
+                
+                for nearby_order in nearby_orders:
+                    if nearby_order.id != primary_order.id:
+                        dist_between_orders = math.sqrt(
+                            (primary_order.lat - nearby_order.lat) ** 2
+                            + (primary_order.lon - nearby_order.lon) ** 2
+                        )
+                        if dist_between_orders < 0.015:
+                            backpack.append(nearby_order)
+                            await send_to_db(
+                                f"SET {nearby_order.id} {nearby_order.lat:.5f},{nearby_order.lon:.5f},{nearby_order.cargo},CLAIMED\n"
                             )
-                        )
-                        await send_to_db(
-                            f"SET {new_state.order_id} {new_state.order_lat},{new_state.order_lon},{new_state.cargo_type},CLAIMED\n"
-                        )
+                            # Control batch limits efficiently
+                            break 
 
             elif not self.is_qrt:
                 # 3. SWARM BLIPS: Generate an ambient Ghost Order so the rider isn't invisible
                 auto_id = f"AUTO-{self.rider_id}-{random.randint(100, 999)}"
                 auto_lat, auto_lon = get_valid_land_coord()
+                new_order = DeliveryOrder(id=auto_id, lat=auto_lat, lon=auto_lon, cargo="STD")
+                state.unclaimed_grid.add_order(new_order)
+                
                 # Broadcast creation to the map
                 await send_to_db(f"SET {auto_id} {auto_lat:.5f},{auto_lon:.5f},STD\n")
                 await asyncio.sleep(0.5)
-                # Claim it immediately
+                
+                state.unclaimed_grid.remove_order(auto_id)
                 await send_to_db(f"SET {auto_id} {auto_lat:.5f},{auto_lon:.5f},STD,CLAIMED\n")
 
-                backpack.append(
-                    DeliveryOrder(id=auto_id, lat=auto_lat, lon=auto_lon, cargo="STD")
-                )
+                backpack.append(new_order)
 
             # --- ROUTE TO HUB ---
             route_to_hub = []
@@ -423,6 +455,9 @@ async def main() -> None:
     print("🚦 Dispatching Fleet (15 Standard, 5 Quick Response)...")
     print("🔥 Igniting Predictive Demand Engine & AI Rebalancer...")
     print("🚧 Smart Choke-Point Routing Active...")
+    
+    global ROUTE_CACHE_LOCK
+    ROUTE_CACHE_LOCK = asyncio.Lock()
 
     async with aiohttp.ClientSession() as session:
         active_riders = []
