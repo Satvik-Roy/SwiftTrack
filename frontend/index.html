@@ -387,6 +387,7 @@
         </button>
         <button
           id="surge-toggle"
+          data-ref="btn-surge"
           class="tactic-btn"
           onclick="toggleSurgeCharge()"
         >
@@ -405,11 +406,15 @@
         Cargo Payload
       </div>
       <div class="cargo-selector">
-        <button class="cargo-btn active std" onclick="setCargo('STD')">
+        <button class="cargo-btn active std" onclick="toggleFilter('STD')">
           Food
         </button>
-        <button class="cargo-btn med" onclick="setCargo('MED')">Medical</button>
-        <button class="cargo-btn cold" onclick="setCargo('COLD')">Cold</button>
+        <button class="cargo-btn active med" onclick="toggleFilter('MED')">
+          Medical
+        </button>
+        <button class="cargo-btn active cold" onclick="toggleFilter('COLD')">
+          Cold
+        </button>
       </div>
     </div>
 
@@ -459,10 +464,7 @@
     <div id="map"></div>
 
     <script>
-      const map = L.map("map", { zoomControl: false }).setView(
-        [25.618, 85.1438],
-        14,
-      );
+      const map = L.map("map", { zoomControl: false }).setView([0, 0], 2);
       L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png").addTo(
         map,
       );
@@ -489,31 +491,11 @@
         iconAnchor: [14, 28],
       });
 
-      const logisticsNodes = {
-        "North Hub": [25.618, 85.1354],
-        "Central Hub": [25.6181, 85.135],
-        "South Node": [25.6119, 85.1189],
-        "West Node": [25.6114, 85.1158],
-        "East Hub": [25.625, 85.12],
-        "City Center Hub": [25.605, 85.145],
-      };
-      Object.entries(logisticsNodes).forEach(([name, coords]) => {
-        L.marker(coords, { icon: hubIcon }).addTo(map).bindPopup(name);
-      });
-
-      L.circle([25.61, 85.13], {
-        color: "red",
-        fillColor: "#f03",
-        fillOpacity: 0.1,
-        radius: 1200,
-      })
-        .addTo(map)
-        .bindPopup("Congestion Zone");
-
       const markers = {};
       const riderLines = {};
       const fullRoutes = {};
       const manualMarkers = {};
+      const hubMarkers = {};
       const orderStates = {};
       const etas = {}; // ETA STORE Added
 
@@ -522,7 +504,11 @@
       let heatLayer = null;
 
       let heatmapEnabled = false;
+      let trafficZoneLayer = null;
+      let cityBounds = null;
       let surgeActive = false;
+      let manualSurgeLock = false;
+      let activeFilters = { STD: true, MED: true, COLD: true };
 
       const driverNames = [
         "Rahul S.",
@@ -554,18 +540,51 @@
       }
 
       function toggleSurgeCharge() {
-        surgeActive = !surgeActive;
-        document.getElementById("surge-toggle").classList.toggle("active");
+        manualSurgeLock = !manualSurgeLock;
+        const btn =
+          document.getElementById("surge-toggle") ||
+          document.getElementById("btn-surge");
+        if (btn) {
+          if (manualSurgeLock) {
+            surgeActive = true;
+            btn.classList.add("active");
+            btn.style.boxShadow = "0 0 10px #ff3366";
+            btn.innerText = "MANUAL OVERRIDE";
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send('SET SURGE_STATE {"active": true, "multiplier": 1.8}\n');
+            }
+          } else {
+            btn.classList.remove("active");
+            btn.style.boxShadow = "none";
+            btn.innerText = "1.8x Surge";
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send('SET SURGE_STATE {"active": false, "multiplier": 1.0}\n');
+            }
+          }
+        }
       }
 
-      function setCargo(type) {
-        selectedCargo = type;
-        document
-          .querySelectorAll(".cargo-btn")
-          .forEach((btn) => btn.classList.remove("active"));
-        document
-          .querySelector(`.cargo-btn.${type.toLowerCase()}`)
-          .classList.add("active");
+      function toggleFilter(type) {
+        activeFilters[type] = !activeFilters[type];
+        const btn = document.querySelector(`.cargo-btn.${type.toLowerCase()}`);
+        if (activeFilters[type]) {
+          btn.classList.add("active");
+        } else {
+          btn.classList.remove("active");
+        }
+        applyFilters();
+      }
+
+      function applyFilters() {
+        for (const key in manualMarkers) {
+          const marker = manualMarkers[key];
+          const type = marker.cargoType || "STD";
+          if (activeFilters[type] !== false) {
+            if (!map.hasLayer(marker)) map.addLayer(marker);
+          } else {
+            if (map.hasLayer(marker)) map.removeLayer(marker);
+          }
+        }
       }
 
       // ADDLOG UPDATED: Includes isNewOrder flag to render ETA element safely
@@ -605,6 +624,46 @@
         document.getElementById("insp-rating").innerText = rating;
         document.getElementById("insp-avatar").src =
           `https://ui-avatars.com/api/?name=${name}&background=0f172a&color=00ffcc&bold=true`;
+
+        if (markers[id] && markers[id].riderData) {
+          const data = markers[id].riderData;
+          document.getElementById("insp-lat").innerText =
+            data.currentLat.toFixed(4);
+          document.getElementById("insp-lon").innerText =
+            data.currentLon.toFixed(4);
+          if (data.currentAngle !== 0) {
+            let compassAngle = (90 - data.currentAngle + 360) % 360;
+            document.getElementById("insp-heading").innerText =
+              `${Math.round(compassAngle)}°`;
+          } else {
+            document.getElementById("insp-heading").innerText = `0°`;
+          }
+
+          const tierEl = document.getElementById("insp-tier");
+          tierEl.innerText = data.tierFlag;
+          if (data.tierFlag === "PRM") {
+            tierEl.style.color = "#fff";
+            tierEl.style.background = "#ffaa00";
+          } else if (data.tierFlag === "QRT") {
+            tierEl.style.color = "#fff";
+            tierEl.style.background = "#00aaff";
+          } else {
+            tierEl.style.color = "var(--premium-gold)";
+            tierEl.style.background = "rgba(255, 204, 0, 0.2)";
+          }
+
+          const statusTextEl = document.getElementById("insp-status");
+          if (data.statusFlag === "TRAFFIC") {
+            statusTextEl.innerText = "IN TRAFFIC";
+            statusTextEl.style.color = "#ff3333";
+          } else if (fullRoutes[id] && fullRoutes[id].length > 0) {
+            statusTextEl.innerText = "IN TRANSIT";
+            statusTextEl.style.color = "#ff00aa";
+          } else {
+            statusTextEl.innerText = "IDLE / PARKED";
+            statusTextEl.style.color = "#ffcc00";
+          }
+        }
 
         inspectorEl.classList.remove("active");
         setTimeout(() => inspectorEl.classList.add("active"), 10);
@@ -662,11 +721,28 @@
               if (iconEl) iconEl.style.transform = `rotate(${currentAngle}deg)`;
             }
             markers[id].setLatLng(currentPos);
+            markers[id].riderData = {
+              currentLat,
+              currentLon,
+              currentAngle,
+              statusFlag,
+              tierFlag,
+            };
           } else {
             markers[id] = L.marker(currentPos, {
               icon: riderIcon,
             }).addTo(map);
-            markers[id].on("click", () => openInspector(id));
+            markers[id].riderData = {
+              currentLat,
+              currentLon,
+              currentAngle,
+              statusFlag,
+              tierFlag,
+            };
+            markers[id].on("click", (e) => {
+              L.DomEvent.stopPropagation(e);
+              openInspector(id);
+            });
           }
 
           if (selectedRider === id) {
@@ -745,6 +821,60 @@
             }
             riderLines[id].setLatLngs(remainingRoute);
           }
+        } else if (key.startsWith("HUB_")) {
+          const coords = data.trim().split(",");
+          if (coords.length >= 2) {
+            const lat = parseFloat(coords[0]);
+            const lon = parseFloat(coords[1]);
+            if (!hubMarkers[key]) {
+              hubMarkers[key] = L.marker([lat, lon], { icon: hubIcon })
+                .addTo(map)
+                .bindPopup(key.replace("HUB_", "") + " HUB");
+            } else {
+              hubMarkers[key].setLatLng([lat, lon]);
+            }
+          }
+        } else if (key === "TRAFFIC_ZONE") {
+          const coords = data.split(",");
+          if (coords.length >= 3) {
+            const lat = parseFloat(coords[0]);
+            const lon = parseFloat(coords[1]);
+            const rad = parseFloat(coords[2]) * 100000; // rough conversion if radius is in degrees? Wait, backend sends radius=0.012, L.circle takes meters, so ~111km per degree. 0.012 -> ~1300m
+            if (!trafficZoneLayer) {
+              trafficZoneLayer = L.circle([lat, lon], {
+                color: "red",
+                fillColor: "#f03",
+                fillOpacity: 0.1,
+                radius: rad,
+                interactive: false,
+              }).addTo(map);
+            } else {
+              trafficZoneLayer.setLatLng([lat, lon]);
+              trafficZoneLayer.setRadius(rad);
+            }
+          }
+        } else if (key === "CITY_BOUNDS") {
+          const coords = data.split(",");
+          if (coords.length >= 4) {
+            cityBounds = [
+              parseFloat(coords[0]), // min_lat
+              parseFloat(coords[1]), // max_lat
+              parseFloat(coords[2]), // min_lon
+              parseFloat(coords[3]), // max_lon
+            ];
+          }
+        } else if (key === "CITY_CENTER") {
+          const coords = data.split(",");
+          if (coords.length >= 2) {
+            const lat = parseFloat(coords[0]);
+            const lon = parseFloat(coords[1]);
+            map.setView([lat, lon], 13);
+            addLog(
+              "SYS",
+              `Geolocated target system to new coordinate anchors.`,
+              "success",
+            );
+          }
         } else if (key === "RALLY") {
           const coords = data.trim().split(",");
           const isNewState = orderStates["RALLY"] !== data.trim();
@@ -770,8 +900,17 @@
           }
           // FAR CRY AUTODRIVE: Listens to Python's demand calculation to toggle Surge UI
         } else if (key === "SURGE_STATE") {
-          const isSurge = data.trim() === "ON";
-          const surgeBtn = document.getElementById("surge-toggle");
+          if (manualSurgeLock) return; // IGNORE BACKEND IF LOCKED
+          let isSurge = false;
+          try {
+            const surgeData = JSON.parse(data.trim());
+            isSurge = surgeData.active;
+          } catch (e) {
+            isSurge = data.trim() === "ON";
+          }
+          const surgeBtn =
+            document.getElementById("surge-toggle") ||
+            document.getElementById("btn-surge");
 
           if (isSurge && !surgeActive) {
             surgeActive = true;
@@ -813,7 +952,11 @@
           orderStates[key] = cleanData;
 
           const cargoParts = cleanData.split(",");
-          const cargoType = cargoParts.length > 2 ? cargoParts[2] : "STD";
+          const rawCargo =
+            cargoParts.length > 2 ? cargoParts[2].trim().toUpperCase() : "STD";
+          const cargoType = ["STD", "MED", "COLD"].includes(rawCargo)
+            ? rawCargo
+            : "STD";
 
           let dotColor = "#ffcc00";
           let logType = "info";
@@ -842,10 +985,26 @@
             if (!manualMarkers[key] && cargoParts.length >= 2) {
               const targetLat = parseFloat(cargoParts[0]);
               const targetLon = parseFloat(cargoParts[1]);
-              manualMarkers[key] = L.circleMarker([targetLat, targetLon], {
+              const marker = L.circleMarker([targetLat, targetLon], {
                 color: dotColor,
                 radius: 8,
-              }).addTo(map);
+              });
+              marker.cargoType = cargoType;
+              marker.on("click", (e) => {
+                L.DomEvent.stopPropagation(e);
+              });
+              manualMarkers[key] = marker;
+              if (activeFilters[cargoType] !== false) {
+                marker.addTo(map);
+              }
+            } else if (manualMarkers[key]) {
+              manualMarkers[key].cargoType = cargoType;
+              if (
+                activeFilters[cargoType] !== false &&
+                !map.hasLayer(manualMarkers[key])
+              ) {
+                map.addLayer(manualMarkers[key]);
+              }
             }
 
             if (manualMarkers[key]) {
@@ -867,12 +1026,26 @@
             if (cargoParts.length >= 2 && !manualMarkers[key]) {
               const targetLat = parseFloat(cargoParts[0]);
               const targetLon = parseFloat(cargoParts[1]);
-              manualMarkers[key] = L.circleMarker([targetLat, targetLon], {
+              const marker = L.circleMarker([targetLat, targetLon], {
                 color: dotColor,
                 radius: 8,
-              })
-                .addTo(map)
-                .bindPopup(`Awaiting Rider...`);
+              }).bindPopup(`Awaiting Rider...`);
+              marker.cargoType = cargoType;
+              marker.on("click", (e) => {
+                L.DomEvent.stopPropagation(e);
+              });
+              manualMarkers[key] = marker;
+              if (activeFilters[cargoType] !== false) {
+                marker.addTo(map);
+              }
+            } else if (manualMarkers[key]) {
+              manualMarkers[key].cargoType = cargoType;
+              if (
+                activeFilters[cargoType] !== false &&
+                !map.hasLayer(manualMarkers[key])
+              ) {
+                map.addLayer(manualMarkers[key]);
+              }
             }
           }
         }
@@ -925,6 +1098,17 @@
           // Update UI counters using active object footprint instead of array mapping string operations
           riderCountEl.innerText = Object.keys(markers).length;
         };
+
+        ws.onclose = () => {
+          statusEl.innerText = "DISCONNECTED (Backend Offline)";
+          statusEl.style.color = "#ff3333";
+        };
+
+        ws.onerror = (error) => {
+          console.error("WebSocket error:", error);
+          statusEl.innerText = "DISCONNECTED (Backend Offline)";
+          statusEl.style.color = "#ff3333";
+        };
       } catch (error) {
         console.error("WebSocket blocked:", error);
         statusEl.innerText = "Error (Run Locally)";
@@ -940,13 +1124,61 @@
       );
 
       map.on("click", (e) => {
-        manualOrderCount++;
         const lat = e.latlng.lat.toFixed(5);
         const lon = e.latlng.lng.toFixed(5);
-        if (ws && ws.readyState === WebSocket.OPEN)
-          ws.send(
-            `SET MANUAL-${manualOrderCount} ${lat},${lon},${selectedCargo}\n`,
-          );
+        const latNum = parseFloat(lat);
+        const lonNum = parseFloat(lon);
+
+        if (cityBounds) {
+          const [min_lat, max_lat, min_lon, max_lon] = cityBounds;
+          if (
+            latNum < min_lat ||
+            latNum > max_lat ||
+            lonNum < min_lon ||
+            lonNum > max_lon
+          ) {
+            console.warn("Order out of city bounds.");
+            addLog("SYS", "Order out of city bounds.", "warning");
+            return;
+          }
+        }
+
+        const popupContent = document.createElement("div");
+        popupContent.style.display = "flex";
+        popupContent.style.flexDirection = "column";
+        popupContent.style.gap = "5px";
+
+        const createBtn = (text, type, bgColor, color) => {
+          const btn = document.createElement("button");
+          btn.innerText = text;
+          btn.style.padding = "5px 10px";
+          btn.style.cursor = "pointer";
+          btn.style.background = bgColor;
+          btn.style.color = color;
+          btn.style.border = "none";
+          btn.style.borderRadius = "4px";
+          btn.style.fontWeight = "bold";
+          btn.onclick = () => {
+            manualOrderCount++;
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(`SET MANUAL-${manualOrderCount} ${lat},${lon},${type}\n`);
+            }
+            map.closePopup();
+          };
+          return btn;
+        };
+
+        popupContent.appendChild(
+          createBtn("+ Food", "STD", "#334466", "#ffcc00"),
+        );
+        popupContent.appendChild(
+          createBtn("+ Medical", "MED", "#ff3366", "#ffffff"),
+        );
+        popupContent.appendChild(
+          createBtn("+ Cold Cargo", "COLD", "#00ccff", "#0b1325"),
+        );
+
+        L.popup().setLatLng([lat, lon]).setContent(popupContent).openOn(map);
       });
 
       map.on("contextmenu", (e) => {

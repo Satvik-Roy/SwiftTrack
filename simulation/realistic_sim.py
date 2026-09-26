@@ -13,19 +13,12 @@ import cachetools
 HOST = "127.0.0.1"
 PORT = 8080
 
-MIN_LAT, MAX_LAT = 25.5900, 25.6500
-MIN_LON, MAX_LON = 85.1000, 85.2000
+CITY_BOUNDS = [25.5900, 25.6500, 85.1000, 85.2000]
+CITY_CENTER = [25.618, 85.135]
 
 TRAFFIC_ZONE = {"lat": 25.6100, "lon": 85.1300, "radius": 0.012}
 
-LOGISTICS_NODES = {
-    "North Hub": [25.6180, 85.1354],
-    "Central Hub": [25.6181, 85.1350],
-    "South Node": [25.6119, 85.1189],
-    "West Node": [25.6114, 85.1158],
-    "East Hub": [25.6250, 85.1200],
-    "City Center Hub": [25.6050, 85.1450],
-}
+LOGISTICS_NODES = {}
 
 # --- THE OSRM RATE LIMIT FIX ---
 ROUTE_CACHE: cachetools.LRUCache = cachetools.LRUCache(maxsize=5000)
@@ -141,7 +134,7 @@ async def send_to_db(message: str) -> None:
     try:
         TELEMETRY_QUEUE.put_nowait(message)
     except asyncio.QueueFull:
-        # Backpressure: Drop the oldest packet, append the new fresh packet 
+        # Backpressure: Drop the oldest packet, append the new fresh packet
         try:
             _ = TELEMETRY_QUEUE.get_nowait()
             TELEMETRY_QUEUE.task_done()  # Crucial to structurally balance join() tasks
@@ -160,7 +153,7 @@ async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
     try:
         while True:
             message = await queue.get()
-            
+
             if writer is None or writer.is_closing():
                 try:
                     reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=2.0)
@@ -173,7 +166,7 @@ async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
             try:
                 writer.write(message.encode())
                 await writer.drain()
-                
+
                 resp = await asyncio.wait_for(reader.read(1024), timeout=1.0)
                 if not resp:
                     writer.close()
@@ -261,7 +254,7 @@ async def fetch_global_state() -> GlobalState:
 
 async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start_lon: float, end_lat: float, end_lon: float) -> Tuple[List[List[float]], float]:
     cache_key = f"{start_lat:.3f},{start_lon:.3f}-{end_lat:.3f},{end_lon:.3f}"
-    
+
     if ROUTE_CACHE_LOCK:
         async with ROUTE_CACHE_LOCK:
             if cache_key in ROUTE_CACHE:
@@ -282,7 +275,7 @@ async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start
                         if ROUTE_CACHE_LOCK:
                             async with ROUTE_CACHE_LOCK:
                                 ROUTE_CACHE[cache_key] = {"route": coords, "duration": duration}
-                                
+
                         OSRM_CIRCUIT_BREAKER.record_success()
                         return coords, duration
                     else:
@@ -333,13 +326,9 @@ async def get_smart_route(session: aiohttp.ClientSession, start_lat: float, star
 
 # --- THE GANGES GEOFENCE ---
 def get_valid_land_coord() -> Tuple[float, float]:
-    while True:
-        lat = random.uniform(MIN_LAT, MAX_LAT)
-        lon = random.uniform(MIN_LON, MAX_LON)
-        # Mathematical approximation of the Ganges southern bank curve in Patna
-        river_bank_lat = 25.6400 - (lon - 85.1000) * 0.25
-        if lat < river_bank_lat:
-            return lat, lon
+    lat = random.uniform(CITY_BOUNDS[0], CITY_BOUNDS[1])
+    lon = random.uniform(CITY_BOUNDS[2], CITY_BOUNDS[3])
+    return lat, lon
 
 
 class Rider:
@@ -352,7 +341,7 @@ class Rider:
     async def drive_route(self, route_coords: List[List[float]], is_premium: bool = False, tier_override: Optional[str] = None) -> None:
         self.current_lat, self.current_lon = route_coords[0][1], route_coords[0][0]
         route_string = ";".join([f"{wp[1]:.5f},{wp[0]:.5f}" for wp in route_coords])
-        
+
         await send_to_db(f"SET R-{self.rider_id}_route {route_string}\n")
 
         base_sleep = 0.05 if is_premium else 0.1
@@ -401,28 +390,45 @@ class Rider:
         while True:
             state: GlobalState = await fetch_global_state()
 
-            # --- QRT PRE-POSITIONING ---
-            if self.is_qrt and len(state.unclaimed_grid.orders) == 0:
-                rally_lat, rally_lon = state.rally_lat, state.rally_lon
+            # --- QRT/PRM RALLY OVERRIDE & PRE-POSITIONING ---
+            is_prm = getattr(self, "tier", None) == "PRM"
+            has_rally = (state.rally_lat is not None and state.rally_lon is not None)
 
-                if rally_lat is not None and rally_lon is not None:
-                    target_lat, target_lon = rally_lat, rally_lon
-                elif state.hotzone_lat is not None:
-                    target_lat = state.hotzone_lat + random.uniform(-0.003, 0.003)
-                    target_lon = state.hotzone_lon + random.uniform(-0.003, 0.003)
-                else:
-                    target_lat, target_lon = self.current_lat, self.current_lon
+            if (self.is_qrt or is_prm) and has_rally:
+                # Rally point exists: override everything and go instantly
+                target_lat, target_lon = state.rally_lat, state.rally_lon
+                dist = math.sqrt((self.current_lat - target_lat) ** 2 + (self.current_lon - target_lon) ** 2)
 
-                dist = math.sqrt(
-                    (self.current_lat - target_lat) ** 2 + (self.current_lon - target_lon) ** 2
-                )
                 if dist > 0.002:
                     route_to_rally, _ = await get_smart_route(
                         session, self.current_lat, self.current_lon, target_lat, target_lon
                     )
                     if route_to_rally:
-                         await self.drive_route(route_to_rally, False, "QRT")
-                         await send_to_db(f"SET R-{self.rider_id}_route CLEAR\n")
+                        tier_lbl = "QRT" if self.is_qrt else "PRM"
+                        await self.drive_route(route_to_rally, False, tier_lbl)
+                        await send_to_db(f"SET R-{self.rider_id}_route CLEAR\n")
+
+                await send_to_db(
+                    f"SET R-{self.rider_id}_loc {self.current_lat:.5f},{self.current_lon:.5f},IDLE,{'QRT' if self.is_qrt else 'PRM'}\n"
+                )
+                await asyncio.sleep(1)
+                continue
+
+            elif self.is_qrt and len(state.unclaimed_grid.orders) == 0:
+                # Normal pre-positioning to hotzones if absolutely idle
+                target_lat, target_lon = self.current_lat, self.current_lon
+                if state.hotzone_lat is not None:
+                    target_lat = state.hotzone_lat + random.uniform(-0.003, 0.003)
+                    target_lon = state.hotzone_lon + random.uniform(-0.003, 0.003)
+
+                dist = math.sqrt((self.current_lat - target_lat) ** 2 + (self.current_lon - target_lon) ** 2)
+                if dist > 0.002:
+                    route_to_rally, _ = await get_smart_route(
+                        session, self.current_lat, self.current_lon, target_lat, target_lon
+                    )
+                    if route_to_rally:
+                        await self.drive_route(route_to_rally, False, "QRT")
+                        await send_to_db(f"SET R-{self.rider_id}_route CLEAR\n")
 
                 await send_to_db(
                     f"SET R-{self.rider_id}_loc {self.current_lat:.5f},{self.current_lon:.5f},IDLE,QRT\n"
@@ -432,8 +438,8 @@ class Rider:
 
             # --- THE BACKPACK LOGIC ---
             backpack: List[DeliveryOrder] = []
-            all_orders = list(state.unclaimed_grid.orders.values()) 
-            
+            all_orders = list(state.unclaimed_grid.orders.values())
+
             manual_orders = [o for o in all_orders if o.id.startswith("MANUAL-")]
             target_orders = manual_orders if manual_orders else all_orders
 
@@ -448,7 +454,7 @@ class Rider:
                 new_state = await fetch_global_state()
 
                 nearby_orders = new_state.unclaimed_grid.get_nearby_orders(primary_order.lat, primary_order.lon)
-                
+
                 for nearby_order in nearby_orders:
                     if nearby_order.id != primary_order.id:
                         dist_between_orders = math.sqrt(
@@ -460,7 +466,7 @@ class Rider:
                             await send_to_db(
                                 f"SET {nearby_order.id} {nearby_order.lat:.5f},{nearby_order.lon:.5f},{nearby_order.cargo},CLAIMED\n"
                             )
-                            break 
+                            break
 
             # --- ROUTE TO HUB ---
             route_to_hub = []
@@ -485,8 +491,8 @@ class Rider:
                 )
                 if not route_to_hub:
                     self.current_lat, self.current_lon = (
-                        random.uniform(MIN_LAT, MAX_LAT),
-                        random.uniform(MIN_LON, MAX_LON),
+                        random.uniform(CITY_BOUNDS[0], CITY_BOUNDS[1]),
+                        random.uniform(CITY_BOUNDS[2], CITY_BOUNDS[3]),
                     )
 
             if not self.is_qrt or backpack:
@@ -496,8 +502,34 @@ class Rider:
 
             # --- MULTI-STOP DELIVERY ---
             if backpack:
-                for order in backpack:
+                i = 0
+                while i < len(backpack):
+                    order = backpack[i]
                     is_premium_run = order.cargo == "MED" or random.random() < 0.25
+
+                    # QRT/PRM Rally Intercept mid-delivery
+                    is_prm = getattr(self, "tier", None) == "PRM" or is_premium_run
+                    if (self.is_qrt or is_prm):
+                        # RE-FETCH STATE TO CHECK FOR RALLY
+                        check_state = await fetch_global_state()
+                        if check_state.rally_lat is not None and check_state.rally_lon is not None:
+                            # Abort remaining orders and return them to the available pool
+                            for dropped_order in backpack[i:]:
+                                await send_to_db(f"SET {dropped_order.id} {dropped_order.lat:.5f},{dropped_order.lon:.5f},{dropped_order.cargo},UNCLAIMED\n")
+                            backpack.clear()
+
+                            # Route directly to RALLY instantly
+                            target_lat, target_lon = check_state.rally_lat, check_state.rally_lon
+                            dist = math.sqrt((self.current_lat - target_lat) ** 2 + (self.current_lon - target_lon) ** 2)
+                            if dist > 0.002:
+                                route_to_rally, _ = await get_smart_route(
+                                    session, self.current_lat, self.current_lon, target_lat, target_lon
+                                )
+                                if route_to_rally:
+                                    tier_lbl = "QRT" if self.is_qrt else "PRM"
+                                    await self.drive_route(route_to_rally, False, tier_lbl)
+                            break
+
                     route_to_cust, duration = await get_smart_route(
                         session, self.current_lat, self.current_lon, order.lat, order.lon
                     )
@@ -511,6 +543,7 @@ class Rider:
                         f"SET {order.id} {order.lat},{order.lon},{order.cargo},DONE\n"
                     )
                     await asyncio.sleep(1)
+                    i += 1
 
                 await send_to_db(f"SET R-{self.rider_id}_route CLEAR\n")
 
@@ -522,42 +555,72 @@ class Rider:
 
 
 async def simulate_heatmap() -> None:
-    centers = list(LOGISTICS_NODES.values())
+    try:
+        from sklearn.cluster import DBSCAN
+        import numpy as np
+    except ImportError:
+        print("Scikit-learn or numpy missing. Heatmap clustering disabled.")
+        return
+
     while True:
-        active_centers = random.sample(centers, k=random.randint(1, 3))
-        points = []
-
-        primary_hotzone = active_centers[0]
-        await send_to_db(f"SET HOTZONE {primary_hotzone[0]:.5f},{primary_hotzone[1]:.5f}\n")
-
-        for center in active_centers:
-            for _ in range(40):
-                lat = random.gauss(center[0], 0.008)
-                lon = random.gauss(center[1], 0.008)
-                points.append(f"{lat:.5f},{lon:.5f}")
-        heatmap_str = ";".join(points)
-        await send_to_db(f"SET HEATMAP_DATA {heatmap_str}\n")
-        await asyncio.sleep(15)
+        try:
+            state = await fetch_global_state()
+            active_orders = list(state.unclaimed_grid.orders.values())
+            
+            if len(active_orders) > 0:
+                coords = [[order.lat, order.lon] for order in active_orders]
+                heatmap_str = ";".join([f"{o.lat:.5f},{o.lon:.5f}" for o in active_orders])
+                await send_to_db(f"SET HEATMAP_DATA {heatmap_str}\n")
+                
+                # Run DBSCAN
+                X = np.array(coords)
+                db = DBSCAN(eps=0.012, min_samples=3).fit(X)
+                labels = db.labels_
+                
+                unique_labels = set(labels)
+                if -1 in unique_labels:
+                    unique_labels.remove(-1)
+                
+                if len(unique_labels) > 0:
+                    # Find the largest cluster
+                    largest_cluster = max(unique_labels, key=lambda l: list(labels).count(l))
+                    cluster_points = X[labels == largest_cluster]
+                    centroid = cluster_points.mean(axis=0)
+                    
+                    await send_to_db(f'SET SURGE_STATE {{"active": true, "multiplier": 1.8}}\n')
+                    await send_to_db(f"SET HOTZONE {centroid[0]:.5f},{centroid[1]:.5f}\n")
+                else:
+                    await send_to_db(f'SET SURGE_STATE {{"active": false, "multiplier": 1.0}}\n')
+                    await send_to_db("SET HOTZONE CLEAR\n")
+            else:
+                await send_to_db("SET HEATMAP_DATA CLEAR\n")
+                await send_to_db(f'SET SURGE_STATE {{"active": false, "multiplier": 1.0}}\n')
+                await send_to_db("SET HOTZONE CLEAR\n")
+                
+        except Exception as e:
+            print(f"Heatmap simulation error: {e}")
+            
+        await asyncio.sleep(5)
 
 
 async def demand_predictor_loop() -> None:
     density_threshold = 2
-    
+
     while True:
         await asyncio.sleep(random.uniform(5.0, 10.0))
-        
+
         auto_id = f"AUTO-SYS-{random.randint(1000, 9999)}"
         auto_lat, auto_lon = get_valid_land_coord()
         await send_to_db(f"SET {auto_id} {auto_lat:.5f},{auto_lon:.5f},STD\n")
-        
+
         state = await fetch_global_state()
-        
+
         surge_active = False
         for cell, orders in state.unclaimed_grid.grid.items():
             if len(orders) >= density_threshold:
                 surge_active = True
                 break
-                
+
         if surge_active:
             await send_to_db('SET SURGE_STATE {"active": true, "multiplier": 1.8}\n')
         else:
@@ -565,6 +628,51 @@ async def demand_predictor_loop() -> None:
 
 
 async def main() -> None:
+    # --- DYNAMIC GEOLOCATION ---
+    # Safe to block briefly before anything else starts
+    try:
+        import sys
+        if sys.stdin.isatty():
+            city = input("🌍 Enter a city name to simulate [Patna, India]: ").strip()
+        else:
+            city = "Patna, India"
+    except EOFError:
+        city = "Patna, India" 
+    if not city:
+        city = "Patna, India"
+
+    print(f"🛰️  Geolocating {city} via Nominatim OSINT...")
+    
+    global CITY_BOUNDS, CITY_CENTER, LOGISTICS_NODES, TRAFFIC_ZONE
+    async with aiohttp.ClientSession() as session:
+        headers = {"User-Agent": "SwiftTrack-Agent/1.0"}
+        async with session.get(f"https://nominatim.openstreetmap.org/search?q={city}&format=json", headers=headers) as resp:
+            data = await resp.json()
+            if not data:
+                print("❌ City not found! Defaulting to Patna.")
+                lat, lon = 25.618, 85.135
+                CITY_BOUNDS = [25.59, 25.65, 85.10, 85.20]
+                CITY_CENTER = [lat, lon]
+            else:
+                top = data[0]
+                lat = float(top['lat'])
+                lon = float(top['lon'])
+                CITY_CENTER = [lat, lon]
+                MAX_DELTA = 0.045
+                CITY_BOUNDS = [lat - MAX_DELTA, lat + MAX_DELTA, lon - MAX_DELTA, lon + MAX_DELTA]
+                print(f"✅ Anchored to {lat}, {lon}. Clamped bounds: {CITY_BOUNDS}")
+                
+            LOGISTICS_NODES.clear()
+            LOGISTICS_NODES.update({
+                "HUB_NORTH": [lat + 0.025, lon],
+                "HUB_CENTRAL": [lat, lon],
+                "HUB_SOUTH": [lat - 0.025, lon],
+                "HUB_WEST": [lat, lon - 0.025],
+                "HUB_EAST": [lat, lon + 0.025]
+            })
+            
+            TRAFFIC_ZONE = {"lat": lat + 0.002, "lon": lon - 0.002, "radius": 0.012}
+
     print("🚦 Dispatching Fleet (15 Standard, 5 Quick Response)...")
     print("🔥 Igniting Predictive Demand Engine & AI Rebalancer...")
     print("🚧 Smart Choke-Point Routing Active...")
@@ -572,15 +680,27 @@ async def main() -> None:
     global ROUTE_CACHE_LOCK, TELEMETRY_QUEUE
     ROUTE_CACHE_LOCK = asyncio.Lock()
     TELEMETRY_QUEUE = asyncio.Queue(maxsize=10000)
+    
+    # Flush database before new session starts
+    await send_to_db("FLUSH\n")
+    
+    # Send city center config strictly immediately so frontend receives it
+    await send_to_db(f"SET CITY_CENTER {CITY_CENTER[0]},{CITY_CENTER[1]}\n")
+    await send_to_db(f"SET CITY_BOUNDS {CITY_BOUNDS[0]},{CITY_BOUNDS[1]},{CITY_BOUNDS[2]},{CITY_BOUNDS[3]}\n")
+    await send_to_db(f"SET TRAFFIC_ZONE {TRAFFIC_ZONE['lat']},{TRAFFIC_ZONE['lon']},{TRAFFIC_ZONE['radius']}\n")
+    
+    # Broadcast Hub positions
+    for hub_id, coords in LOGISTICS_NODES.items():
+        await send_to_db(f"SET {hub_id} {coords[0]:.5f},{coords[1]:.5f}\n")
 
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
-    
+
     def signal_handler():
         print("\n🛑 Received termination signal! Commencing graceful shutdown...")
         if main_task and not main_task.done():
             main_task.cancel()
-            
+
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, signal_handler)
 
@@ -595,12 +715,12 @@ async def main() -> None:
             background_tasks = []
             for rider in active_riders:
                 background_tasks.append(asyncio.create_task(rider.update_loop(session)))
-            
+
             background_tasks.append(asyncio.create_task(simulate_heatmap()))
             background_tasks.append(asyncio.create_task(demand_predictor_loop()))
-            
+
             flusher_task = asyncio.create_task(telemetry_flusher(TELEMETRY_QUEUE))
-            
+
             try:
                 while True:
                     await asyncio.sleep(1)
@@ -608,24 +728,24 @@ async def main() -> None:
                 print("\n🛑 Halting Rider tasks & Predictor loop...")
                 for task in background_tasks:
                     task.cancel()
-                
+
                 await asyncio.gather(*background_tasks, return_exceptions=True)
-                
+
                 print("⏳ Draining telemetry buffer... (preventing zombie packets)")
                 if TELEMETRY_QUEUE:
                     try:
                         await asyncio.wait_for(TELEMETRY_QUEUE.join(), timeout=3.0)
                     except asyncio.TimeoutError:
                         print("⚠️ Telemetry queue drain timed out.")
-                
+
                 flusher_task.cancel()
                 try:
                     await flusher_task
                 except asyncio.CancelledError:
                     pass
-                
+
                 print("🔌 Closing network sessions seamlessly.")
-                raise 
+                raise
     except asyncio.CancelledError:
         print("✅ Shutdown complete.")
 

@@ -33,4 +33,5 @@ public:
     void load_from_disk();
     std::string get(const std::string& key);
     std::string get_all();
+    void flush_all();
 };

@@ -127,3 +127,20 @@ std::string KVStore::get_all() {
     }
     return result;
 }
+void KVStore::flush_all() {
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        store.clear();
+    }
+    
+    // Clear out the wal queue so pending disk writes are discarded
+    {
+        std::lock_guard<std::mutex> lock(queue_mtx);
+        std::queue<WriteOperation> empty;
+        std::swap(wal_queue, empty);
+    }
+    
+    // Truncate the file
+    std::ofstream backup_file("ledger.txt", std::ios::trunc | std::ios::out);
+    backup_file.close();
+}

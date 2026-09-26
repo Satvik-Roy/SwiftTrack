@@ -27,6 +27,23 @@ void process_command(const std::string& message, int client_fd, KVStore& engine,
             // MSG_NOSIGNAL prevents Linux SIGPIPE termination on broken network pipes
             send(client_fd, result.c_str(), result.length(), MSG_NOSIGNAL);
         }
+        else if (message == "FLUSH") {
+            engine.flush_all();
+            std::string result = "RESET\n";
+            send(client_fd, result.c_str(), result.length(), MSG_NOSIGNAL);
+            
+            // Broadcast RESET down all active firehoses
+            for (auto it = subscribers.begin(); it != subscribers.end();) {
+                int bytes_sent = send(*it, result.c_str(), result.length(), MSG_NOSIGNAL);
+                if (bytes_sent == -1 && (errno == EPIPE || errno == ECONNRESET)) {
+                    close(*it);
+                    it = subscribers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            std::cout << "🔥 [SYS] Ledger truncated. Memory wiped. System flushed.\n";
+        }
         else if (message == "SUBSCRIBE") {
             // Register socket for push events
             if (std::find(subscribers.begin(), subscribers.end(), client_fd) == subscribers.end()) {
