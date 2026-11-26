@@ -9,7 +9,7 @@
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
     />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="https://unpkg.com/leaflet.heat/dist/leaflet-heat.js"></script>
+    <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
     <style>
       :root {
         --brand-accent: #00ffcc;
@@ -336,6 +336,36 @@
         filter: drop-shadow(0px 4px 6px rgba(255, 153, 0, 0.5));
       }
 
+      @keyframes qrtPulse {
+        0% {
+          box-shadow: 0 0 0 0 rgba(255, 153, 0, 0.7);
+        }
+        70% {
+          box-shadow: 0 0 0 8px rgba(255, 153, 0, 0);
+        }
+        100% {
+          box-shadow: 0 0 0 0 rgba(255, 153, 0, 0);
+        }
+      }
+      .rider-badge-qrt {
+        animation: qrtPulse 1.6s infinite;
+      }
+
+      @keyframes hotzonePulse {
+        0%,
+        100% {
+          fill-opacity: 0.16;
+          stroke-opacity: 0.85;
+        }
+        50% {
+          fill-opacity: 0.3;
+          stroke-opacity: 0.45;
+        }
+      }
+      .hotzone-pulse {
+        animation: hotzonePulse 2s ease-in-out infinite;
+      }
+
       @keyframes pulse {
         0% {
           box-shadow: 0 0 0 0 rgba(255, 204, 0, 0.7);
@@ -469,15 +499,37 @@
         map,
       );
 
-      // SLEEK OFFLINE SVG ICON
-      const riderSvg = `<svg width="100%" height="100%" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14.5 13.5L14 10C14 10 13.5 9 12 9H9.5L8 12.5M16 18.5C17.3807 18.5 18.5 17.3807 18.5 16C18.5 14.6193 17.3807 13.5 16 13.5C14.6193 13.5 13.5 14.6193 13.5 16C13.5 17.3807 14.6193 18.5 16 18.5ZM7 18.5C8.38071 18.5 9.5 17.3807 9.5 16C9.5 14.6193 8.38071 13.5 7 13.5C5.61929 13.5 4.5 14.6193 4.5 16C4.5 17.3807 5.61929 18.5 7 18.5Z" stroke="#00ffcc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 9V6.5C12 5.67157 12.6716 5 13.5 5H15M8 12.5L5 12C4 12 3 13 3 14" stroke="#00ffcc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      // DIRECTIONAL INLINE SVG RIDER BADGES BY TIER
+      function createRiderIcon(tierFlag) {
+        if (tierFlag === "QRT") {
+          return L.divIcon({
+            className: "custom-rider-icon rider-qrt",
+            html: `<div class="rider-badge rider-badge-qrt" style="width: 28px; height: 28px; background: rgba(15, 23, 42, 0.95); border: 2px solid #ff9900; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-sizing: border-box;"><svg class="rider-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" style="transition: transform 0.15s linear;"><path d="M12 3L19 19L12 15.5L5 19L12 3Z" fill="#ff9900" stroke="#ff9900" stroke-width="1.5" stroke-linejoin="round"/></svg></div>`,
+            iconSize: [28, 28],
+            iconAnchor: [14, 14],
+          });
+        }
+        if (tierFlag === "PRM") {
+          return L.divIcon({
+            className: "custom-rider-icon rider-prm",
+            html: `<div class="rider-badge rider-badge-prm" style="width: 28px; height: 28px; background: rgba(15, 23, 42, 0.95); border: 2px solid #ff3366; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 10px rgba(255, 51, 102, 0.75); box-sizing: border-box;"><svg class="rider-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" style="transition: transform 0.15s linear;"><path d="M12 3L19 19L12 15.5L5 19L12 3Z" fill="#ff3366" stroke="#ff3366" stroke-width="1.5" stroke-linejoin="round"/></svg></div>`,
+            iconSize: [28, 28],
+            iconAnchor: [14, 14],
+          });
+        }
+        return L.divIcon({
+          className: "custom-rider-icon rider-std",
+          html: `<div class="rider-badge rider-badge-std" style="width: 26px; height: 26px; background: rgba(15, 23, 42, 0.92); border: 2px solid #00ffcc; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 8px rgba(0, 255, 204, 0.6); box-sizing: border-box;"><svg class="rider-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" style="transition: transform 0.15s linear;"><path d="M12 3L19 19L12 15.5L5 19L12 3Z" fill="#00ffcc" stroke="#00ffcc" stroke-width="1.5" stroke-linejoin="round"/></svg></div>`,
+          iconSize: [26, 26],
+          iconAnchor: [13, 13],
+        });
+      }
 
-      const riderIcon = L.divIcon({
-        className: "custom-rider-icon",
-        html: `<div style="width: 28px; height: 28px; background: #0f172a; border: 2px solid #00ffcc; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 10px #00ffcc; transition: transform 0.2s;">${riderSvg}</div>`,
-        iconSize: [32, 32],
-        iconAnchor: [16, 16],
-      });
+      const riderIcons = {
+        STD: createRiderIcon("STD"),
+        QRT: createRiderIcon("QRT"),
+        PRM: createRiderIcon("PRM"),
+      };
       const hubIcon = L.divIcon({
         className: "custom-hub-icon",
         html: `<img src="https://cdn-icons-png.flaticon.com/512/2312/2312683.png" style="width:100%; height:100%;" alt="Hub"/>`,
@@ -504,6 +556,7 @@
       let heatLayer = null;
 
       let heatmapEnabled = false;
+      let hotzoneLayer = null;
       let trafficZoneLayer = null;
       let cityBounds = null;
       let surgeActive = false;
@@ -610,6 +663,9 @@
             : "";
         li.innerHTML = `<span class="log-time">[${time}] ${orderId}</span> ${message} ${surgeNotice} ${etaHtml}`;
         ledgerEl.prepend(li);
+        while (ledgerEl.children.length > 50) {
+          ledgerEl.removeChild(ledgerEl.lastElementChild);
+        }
       }
 
       function openInspector(id) {
@@ -709,35 +765,46 @@
           const tierFlag = (coords[3] || "STD").trim();
 
           const currentPos = L.latLng(currentLat, currentLon);
+          const normalizedTier =
+            tierFlag === "QRT" || tierFlag === "PRM" ? tierFlag : "STD";
           let currentAngle = 0;
 
           if (markers[id]) {
             const lastPos = markers[id].getLatLng();
+            currentAngle = markers[id].riderData
+              ? markers[id].riderData.currentAngle
+              : 0;
             if (lastPos.lat !== currentLat || lastPos.lng !== currentLon) {
               const dy = currentLat - lastPos.lat;
               const dx = currentLon - lastPos.lng;
               currentAngle = Math.atan2(dx, dy) * (180 / Math.PI);
-              const iconEl = markers[id].getElement().querySelector("img");
-              if (iconEl) iconEl.style.transform = `rotate(${currentAngle}deg)`;
+            }
+            if (markers[id].tierFlag !== normalizedTier) {
+              markers[id].setIcon(riderIcons[normalizedTier]);
+              markers[id].tierFlag = normalizedTier;
             }
             markers[id].setLatLng(currentPos);
+            const markerEl = markers[id].getElement();
+            const svgEl = markerEl ? markerEl.querySelector("svg") : null;
+            if (svgEl) svgEl.style.transform = `rotate(${currentAngle}deg)`;
             markers[id].riderData = {
               currentLat,
               currentLon,
               currentAngle,
               statusFlag,
-              tierFlag,
+              tierFlag: normalizedTier,
             };
           } else {
             markers[id] = L.marker(currentPos, {
-              icon: riderIcon,
+              icon: riderIcons[normalizedTier],
             }).addTo(map);
+            markers[id].tierFlag = normalizedTier;
             markers[id].riderData = {
               currentLat,
               currentLon,
               currentAngle,
               statusFlag,
-              tierFlag,
+              tierFlag: normalizedTier,
             };
             markers[id].on("click", (e) => {
               L.DomEvent.stopPropagation(e);
@@ -899,6 +966,34 @@
             }
           }
           // FAR CRY AUTODRIVE: Listens to Python's demand calculation to toggle Surge UI
+        } else if (key === "HOTZONE") {
+          const cleanHotzone = data.trim();
+          if (cleanHotzone === "CLEAR") {
+            if (hotzoneLayer) {
+              map.removeLayer(hotzoneLayer);
+              hotzoneLayer = null;
+            }
+          } else {
+            const coords = cleanHotzone.split(",");
+            if (coords.length >= 2) {
+              const lat = parseFloat(coords[0]);
+              const lon = parseFloat(coords[1]);
+              if (!Number.isNaN(lat) && !Number.isNaN(lon)) {
+                if (!hotzoneLayer) {
+                  hotzoneLayer = L.circle([lat, lon], {
+                    color: "#ff00aa",
+                    fillColor: "#ff00aa",
+                    fillOpacity: 0.16,
+                    radius: 700,
+                    interactive: false,
+                    className: "hotzone-pulse",
+                  }).addTo(map);
+                } else {
+                  hotzoneLayer.setLatLng([lat, lon]);
+                }
+              }
+            }
+          }
         } else if (key === "SURGE_STATE") {
           if (manualSurgeLock) return; // IGNORE BACKEND IF LOCKED
           let isSurge = false;
@@ -1059,9 +1154,59 @@
           statusEl.style.color = "#00ffcc";
         };
 
+        function resetWorldState() {
+          for (const key in markers) {
+            if (map.hasLayer(markers[key])) map.removeLayer(markers[key]);
+            delete markers[key];
+          }
+          for (const key in manualMarkers) {
+            manualMarkers[key].remove();
+            if (map.hasLayer(manualMarkers[key])) map.removeLayer(manualMarkers[key]);
+            delete manualMarkers[key];
+          }
+          for (const key in riderLines) {
+            if (map.hasLayer(riderLines[key])) map.removeLayer(riderLines[key]);
+            delete riderLines[key];
+          }
+          for (const key in hubMarkers) {
+            if (map.hasLayer(hubMarkers[key])) map.removeLayer(hubMarkers[key]);
+            delete hubMarkers[key];
+          }
+          for (const key in fullRoutes) delete fullRoutes[key];
+          for (const key in orderStates) delete orderStates[key];
+          for (const key in etas) delete etas[key];
+
+          if (rallyMarker) {
+            if (map.hasLayer(rallyMarker)) map.removeLayer(rallyMarker);
+            rallyMarker = null;
+          }
+          if (hotzoneLayer) {
+            if (map.hasLayer(hotzoneLayer)) map.removeLayer(hotzoneLayer);
+            hotzoneLayer = null;
+          }
+          if (trafficZoneLayer) {
+            if (map.hasLayer(trafficZoneLayer)) map.removeLayer(trafficZoneLayer);
+            trafficZoneLayer = null;
+          }
+          if (heatLayer) {
+            if (map.hasLayer(heatLayer)) map.removeLayer(heatLayer);
+            heatLayer = null;
+          }
+
+          manualOrderCount = 0;
+          closeInspector();
+          ledgerEl.innerHTML = "";
+          riderCountEl.innerText = "0";
+        }
+
         ws.onmessage = (event) => {
           const message = event.data;
           if (!message) return;
+
+          if (message.trim() === "RESET") {
+            resetWorldState();
+            return;
+          }
 
           // 1. Initial Map Hydration via SYNC array payload
           if (message.startsWith("SYNC ")) {

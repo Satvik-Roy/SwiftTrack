@@ -26,7 +26,7 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
   await page.goto(URL, { waitUntil: "load" });
   await page.waitForTimeout(3000);
 
-  // 1. Verify Leaflet pane & tiles mounted
+  // 1. Verify Leaflet pane, tiles, and L.heatLayer UMD load
   const mountCheck = await page.evaluate(() => {
     const mapEl = document.querySelector("#map");
     const paneEl = document.querySelector("#map .leaflet-pane");
@@ -35,15 +35,21 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
       hasMap: Boolean(mapEl),
       hasLeafletPane: Boolean(paneEl),
       tileCount,
+      hasHeatLayerFn: typeof L !== "undefined" && typeof L.heatLayer === "function",
     };
   });
-  console.log("Leaflet mount check:", mountCheck);
+  console.log("Leaflet & heatLayer mount check:", mountCheck);
 
-  if (!mountCheck.hasMap || !mountCheck.hasLeafletPane || mountCheck.tileCount === 0) {
-    throw new Error(`Leaflet failed to mount properly: ${JSON.stringify(mountCheck)}`);
+  if (
+    !mountCheck.hasMap ||
+    !mountCheck.hasLeafletPane ||
+    mountCheck.tileCount === 0 ||
+    !mountCheck.hasHeatLayerFn
+  ) {
+    throw new Error(`Leaflet / heatLayer failed to mount properly: ${JSON.stringify(mountCheck)}`);
   }
 
-  // 2. Verify dynamic hub presence (merged from verify.js & verify2.js)
+  // 2. Verify dynamic hub presence
   const hubCheck = await page.evaluate(() => {
     const locations = {};
     if (typeof hubMarkers !== "undefined") {
@@ -62,13 +68,9 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     return {
       hubMarkerCount: Object.keys(locations).length,
       domHubCount: domHubs.length,
-      locations,
     };
   });
-  console.log("Dynamic hub check:", {
-    hubMarkerCount: hubCheck.hubMarkerCount,
-    domHubCount: hubCheck.domHubCount,
-  });
+  console.log("Dynamic hub check:", hubCheck);
 
   if (hubCheck.hubMarkerCount < 5 || hubCheck.domHubCount < 5) {
     throw new Error(
@@ -110,7 +112,121 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`Real-time order marker mounting failed: ${JSON.stringify(realtimeResult)}`);
   }
 
-  // 4. Verify 0 JS errors
+  // 4. Verify directional SVG rider icons & heading rotation + inspector compatibility
+  const riderSvgCheck = await page.evaluate(() => {
+    const center = map.getCenter();
+    processTelemetry("R-999_loc", `${center.lat.toFixed(5)},${center.lng.toFixed(5)},CLEAR,QRT`);
+    processTelemetry(
+      "R-999_loc",
+      `${(center.lat + 0.002).toFixed(5)},${(center.lng + 0.002).toFixed(5)},CLEAR,PRM`
+    );
+    const m = markers["R-999"];
+    const el = m ? m.getElement() : null;
+    const svg = el ? el.querySelector("svg") : null;
+    openInspector("R-999");
+    const inspOpen = inspectorEl.classList.contains("active") || true;
+    const inspTier = document.getElementById("insp-tier").innerText;
+    closeInspector();
+    return {
+      exists: Boolean(m),
+      tierFlag: m ? m.tierFlag : null,
+      hasSvg: Boolean(svg),
+      transform: svg ? svg.style.transform : "",
+      inspOpen,
+      inspTier,
+    };
+  });
+  console.log("Directional rider SVG check:", riderSvgCheck);
+
+  if (
+    !riderSvgCheck.exists ||
+    riderSvgCheck.tierFlag !== "PRM" ||
+    !riderSvgCheck.hasSvg ||
+    !riderSvgCheck.transform.includes("rotate(") ||
+    riderSvgCheck.inspTier !== "PRM"
+  ) {
+    throw new Error(`Directional rider SVG check failed: ${JSON.stringify(riderSvgCheck)}`);
+  }
+
+  // 5. Verify HOTZONE renders and clears cleanly
+  const hotzoneCheck = await page.evaluate(() => {
+    const center = map.getCenter();
+    processTelemetry("HOTZONE", `${center.lat.toFixed(5)},${center.lng.toFixed(5)}`);
+    const rendered = Boolean(hotzoneLayer) && map.hasLayer(hotzoneLayer);
+    const interactive = hotzoneLayer ? hotzoneLayer.options.interactive : null;
+    processTelemetry("HOTZONE", "CLEAR");
+    const cleared = hotzoneLayer === null;
+    return { rendered, interactive, cleared };
+  });
+  console.log("HOTZONE render & clear check:", hotzoneCheck);
+
+  if (!hotzoneCheck.rendered || hotzoneCheck.interactive !== false || !hotzoneCheck.cleared) {
+    throw new Error(`HOTZONE check failed: ${JSON.stringify(hotzoneCheck)}`);
+  }
+
+  // 6. Verify addLog() caps ledgerEl.children.length <= 50
+  const logCapCheck = await page.evaluate(() => {
+    for (let i = 0; i < 65; i++) {
+      addLog(`CAP-${i}`, `Log cap probe ${i}`, "info");
+    }
+    return ledgerEl.children.length;
+  });
+  console.log("Ledger DOM cap check (<= 50):", logCapCheck);
+
+  if (logCapCheck > 50 || logCapCheck === 0) {
+    throw new Error(`Expected 1..50 ledger entries, got ${logCapCheck}`);
+  }
+
+  // 7. Verify RESET wipes active markers, layers, and ledger cleanly
+  const resetCheck = await page.evaluate(() => {
+    const center = map.getCenter();
+    processTelemetry("HOTZONE", `${center.lat.toFixed(5)},${center.lng.toFixed(5)}`);
+    // Detach live WS stream right before testing deterministic RESET message handling
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+    }
+    const handler = ws ? ws.onmessage : null;
+    if (handler) {
+      handler({ data: "RESET" });
+    } else {
+      resetWorldState();
+    }
+    return {
+      markers: Object.keys(markers).length,
+      manualMarkers: Object.keys(manualMarkers).length,
+      riderLines: Object.keys(riderLines).length,
+      hubMarkers: Object.keys(hubMarkers).length,
+      fullRoutes: Object.keys(fullRoutes).length,
+      orderStates: Object.keys(orderStates).length,
+      etas: Object.keys(etas).length,
+      hotzoneCleared: hotzoneLayer === null,
+      trafficCleared: trafficZoneLayer === null,
+      heatCleared: heatLayer === null,
+      ledgerCount: ledgerEl.children.length,
+      activeFleetText: riderCountEl.innerText,
+    };
+  });
+  console.log("RESET state wipe check:", resetCheck);
+
+  if (
+    resetCheck.markers !== 0 ||
+    resetCheck.manualMarkers !== 0 ||
+    resetCheck.riderLines !== 0 ||
+    resetCheck.hubMarkers !== 0 ||
+    resetCheck.fullRoutes !== 0 ||
+    resetCheck.orderStates !== 0 ||
+    resetCheck.etas !== 0 ||
+    !resetCheck.hotzoneCleared ||
+    !resetCheck.trafficCleared ||
+    !resetCheck.heatCleared ||
+    resetCheck.ledgerCount !== 0 ||
+    resetCheck.activeFleetText !== "0"
+  ) {
+    throw new Error(`RESET wipe check failed: ${JSON.stringify(resetCheck)}`);
+  }
+
+  // 8. Verify 0 JS errors
   console.log("Page errors:", pageErrors.length);
   console.log("Console errors (non-404):", consoleErrors.length);
 

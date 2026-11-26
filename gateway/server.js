@@ -8,7 +8,7 @@ const wss = new WebSocket.Server({ port: WS_PORT });
 console.log(`🚀 Node.js Gateway running! WebSocket listening on Port ${WS_PORT}`);
 
 // 1. Maintain local state cache for decoupled hydration!
-const localStateCache = {};
+let localStateCache = {};
 
 // Web Browser Connect Logic
 wss.on("connection", (ws) => {
@@ -56,7 +56,16 @@ function connectToDatabase() {
       telemetryBuffer = telemetryBuffer.substring(newlineIndex + 1);
 
       if (completeCommand && completeCommand !== "OK") {
-        
+        if (completeCommand === "RESET") {
+          localStateCache = {};
+          wss.clients.forEach((browser) => {
+            if (browser.readyState === WebSocket.OPEN) {
+              browser.send("RESET");
+            }
+          });
+          continue;
+        }
+
         // 2. Parse SET Commands into local Memory
         const parts = completeCommand.split(" ");
         if (parts[0] === "SET" && parts.length >= 3) {

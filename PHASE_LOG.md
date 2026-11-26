@@ -20,6 +20,7 @@
 - **WebSocket (`gateway/server.js` <-> `frontend/index.html` on `:3000`):**
   - Server -> Client on connect: `SYNC <JSON of localStateCache>`
   - Server -> Client delta: `SET <key> <value>` (replayed verbatim from C++ `SUBSCRIBE` stream)
+  - Server -> Client reset: `RESET` (clears `gateway/server.js` `localStateCache` and wipes frontend Leaflet layers, state maps, ledger DOM, and fleet count)
   - Client -> Server pass-through: `SET MANUAL-<n> <lat>,<lon>,<STD|MED|COLD>\n`, `SET RALLY <lat>,<lon>\n`, `SET SURGE_STATE {"active": <bool>, "multiplier": <float>}\n`
 - **Telemetry Keys / Prefixes:**
   - `CITY_CENTER` (`lat,lon`), `CITY_BOUNDS` (`min_lat,max_lat,min_lon,max_lon`), `TRAFFIC_ZONE` (`lat,lon,radius`)
@@ -27,14 +28,12 @@
   - `R-<id>_loc` (`lat,lon,<CLEAR|TRAFFIC|IDLE>,<STD|PRM|QRT>`), `R-<id>_route` (`lat1,lon1;...` or `CLEAR`)
   - `MANUAL-<id>` / `AUTO-<id>` (`lat,lon,<STD|MED|COLD>[,CLAIMED|DONE|UNCLAIMED]`), `<ORDER_ID>_ETA` (`<minutes>`)
   - `RALLY` (`lat,lon`), `SURGE_STATE` (`{"active": <bool>, "multiplier": <float>}` or `"ON"`), `HEATMAP_DATA` (`lat,lon;...` or `CLEAR`)
-  - `HOTZONE` (`lat,lon` or `CLEAR`, emitted/consumed in Python only)
+  - `HOTZONE` (`lat,lon` or `CLEAR`, rendered as a pulsing non-interactive `#ff00aa` `L.circle` in `frontend/index.html`)
 
 ## Verified Code Gaps (Open)
-- **`gateway/server.js` ignores `RESET`:** `primaryEngineConnection.on("data")` only processes `parts[0] === "SET" && parts.length >= 3` (`gateway/server.js:58`). `RESET\n` from `FLUSH` is dropped, `localStateCache` is never cleared, and neither gateway nor `frontend/index.html` handles `RESET`.
-- **`frontend/index.html` does not render `HOTZONE`:** `realistic_sim.py` emits `SET HOTZONE <lat>,<lon>` / `SET HOTZONE CLEAR` (`591-598`) and reads it in `fetch_global_state()` (`242-247`), but `frontend/index.html` has no `HOTZONE` branch or placeholder anywhere.
-- **`addLog()` in `frontend/index.html` grows unbounded:** `addLog()` (`591-613`) prepends a new `<li>` via `ledgerEl.prepend(li)` on every event with no DOM node cap or pruning.
 - **C++ compiler warnings (`g++ -Wall`):** **0 warnings** in `backend/KVStore.cpp` and `backend/main.cpp` (verified with `g++ -O3 -std=c++17 -Wall`).
-- **Unpinned `leaflet.heat` CDN regression (`frontend/index.html:12`):** Unversioned `unpkg.com/leaflet.heat/dist/leaflet-heat.js` now resolves to ESM `1.0.1`, causing `Cannot use import statement outside a module` on page load (`L.heatLayer` undefined).
+- **`HEATMAP_DATA CLEAR` handling (`frontend/index.html`):** `realistic_sim.py` emits `SET HEATMAP_DATA CLEAR\n` when zero active orders exist, whereas `frontend/index.html` checks `if (!pointsStr) return;` without clearing `heatLayer` on `"CLEAR"`.
+- *(Closed in Phase 10: `gateway/server.js` + `frontend/index.html` `RESET` pipeline, `HOTZONE` rendering, `addLog()` 50-node DOM cap, and `leaflet.heat@0.2.0` UMD pinning.)*
 
 ---
 
@@ -53,3 +52,9 @@ Consolidated `verify.js` and `verify2.js` into [`tests/smoke.js`](tests/smoke.js
 Removed `verify.js` and `verify2.js` from root and added `"test:e2e": "node tests/smoke.js"` to [`package.json`](package.json).
 Audited source files on disk to author [`PHASE_LOG.md`](PHASE_LOG.md) with wire protocols, `0` C++ `-Wall` warnings, and open code gaps.
 Verification (`npm run test:e2e` against live 4-service stack): Leaflet mount (`24` tiles), `5` dynamic hubs, and real-time order mounting (`46 -> 47`) passed; failed `0` page errors due to unpinned `leaflet.heat@1.0.1` ESM CDN error in `frontend/index.html:12`.
+
+### Phase 10 (Frontend Telemetry Polish, End-to-End RESET & E2E Pass)
+Pinned [`frontend/index.html`](frontend/index.html) to `https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js` UMD, eliminating the ESM `SyntaxError` and restoring `L.heatLayer`.
+Wired `RESET` end-to-end across [`gateway/server.js`](gateway/server.js) (`localStateCache = {}` + WS broadcast) and [`frontend/index.html`](frontend/index.html) (`resetWorldState()` clearing all Leaflet layers, state maps, ledger DOM, and fleet count).
+Added pulsing non-interactive `HOTZONE` `L.circle` rendering/clearing, capped `addLog()` at 50 `<li>` nodes, and upgraded rider markers to tier-specific directional inline SVGs (`STD` cyan, `QRT` pulsing amber, `PRM` crimson) with clean inner-SVG rotation.
+Expanded [`tests/smoke.js`](tests/smoke.js) and verified `npm run test:e2e` passes (`0` page/console errors, `L.heatLayer`, `5` hubs, real-time order mount, directional SVGs, `HOTZONE`, 50-log cap, and `RESET`) plus live TCP `FLUSH` -> WS `RESET` propagation.
