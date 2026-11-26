@@ -1,0 +1,43 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8080:8080"
+    stop_grace_period: 5s
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080'"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+      start_period: 2s
+
+  gateway:
+    build: ./gateway
+    ports:
+      - "3000:3000"
+    environment:
+      DB_HOST: backend
+      DB_PORT: "8080"
+      WS_PORT: "3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    stop_grace_period: 5s
+
+  simulation:
+    build: ./simulation
+    environment:
+      DB_HOST: backend
+      DB_PORT: "8080"
+      SIM_CITY: ${SIM_CITY:-Patna, India}
+    depends_on:
+      backend:
+        condition: service_healthy
+    stop_grace_period: 5s
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8000:80"
+    depends_on:
+      - gateway

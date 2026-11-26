@@ -1,0 +1,14 @@
+.git
+.gitignore
+.ruff_cache
+compile_commands.json
+node_modules
+gateway/node_modules
+venv
+backend/build
+backend/engine
+backend/ledger*.txt
+skills
+tests
+__pycache__
+*.pyc

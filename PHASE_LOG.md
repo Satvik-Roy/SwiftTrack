@@ -3,12 +3,13 @@
 ## Live System Snapshot
 
 ### Services, Commands & Ports
-| Service | Run Command | Ports / Network |
+- **One-Command Docker Launch:** `SIM_CITY="Patna, India" docker compose up -d --build` (teardown: `docker compose down`).
+| Service | Bare-Metal / Container Build | Ports / Network |
 | --- | --- | --- |
-| C++ Broker & WAL Engine | `cd backend && ./engine` (build: `cmake -S backend -B backend/build && cmake --build backend/build -j`) | TCP `8080` (`INADDR_ANY`, `SO_REUSEADDR`, graceful `SIGINT`/`SIGTERM`) |
-| Node.js Hydration Gateway | `node gateway/server.js` | Upstream TCP `127.0.0.1:8080`, WebSocket `3000` |
-| Python Async Physics Engine | `./venv/bin/python simulation/realistic_sim.py` | Upstream TCP `127.0.0.1:8080`; HTTP to Nominatim (`timeout=3.0`) & OSRM `route`/`nearest` (`timeout=3.0`/`2.0`, `LAND_MASK_CACHE` 4000 cells) |
-| Frontend Static Server | `python3 -m http.server 8000 --directory frontend` | HTTP `8000` (connects to `ws://localhost:3000`; OSRM `nearest` click guard `timeout=1.5s`) |
+| C++ Broker & WAL Engine | `cd backend && ./engine` (`cmake -S backend -B backend/build && cmake --build backend/build -j`; `backend/Dockerfile` multi-stage `debian:bookworm-slim`) | TCP `PORT` (default `8080`, `INADDR_ANY`, `SO_REUSEADDR`, graceful `SIGINT`/`SIGTERM`, TCP healthcheck) |
+| Node.js Hydration Gateway | `node gateway/server.js` (`gateway/Dockerfile` `node:22-alpine`) | Upstream TCP `DB_HOST:DB_PORT` (`127.0.0.1:8080` / Docker `backend:8080`), WebSocket `WS_PORT` (`3000`) |
+| Python Async Physics Engine | `./venv/bin/python simulation/realistic_sim.py` (`simulation/Dockerfile` `python:3.12-slim`, `PYTHONUNBUFFERED=1`) | Upstream TCP `DB_HOST:DB_PORT`; `SIM_CITY` env override; HTTP Nominatim (`timeout=3.0`) & OSRM (`timeout=3.0`/`2.0`, `LAND_MASK_CACHE` 4000) |
+| Frontend Static Server | `python3 -m http.server 8000 --directory frontend` (`frontend/Dockerfile` `nginx:alpine`) | HTTP `8000` (dynamic `ws://${wsHost}:3000`; OSRM `nearest` click guard `timeout=1.5s`) |
 
 ### Active Wire Protocols
 - **TCP (`backend/main.cpp`, `\n`-delimited):**
@@ -72,3 +73,8 @@ Added bounded `LAND_MASK_CACHE` (`LRUCache(4000)` + `asyncio.Lock`), `snap_to_dr
 Snapped all 5 startup hubs (`resolve_land_hub` rotating/stepping inland on water hits) plus rider spawns and `auto_order_generator()` targets onto verified road coordinates with verified-hub fallback jitter.
 Updated [`frontend/index.html`](frontend/index.html) `map.on("click")` with an `AbortController` (`1.5s`) OSRM `nearest` check rejecting `distance > 250` clicks with a warning log + 1.5s popup and snapping valid clicks to roads.
 Extended [`tests/smoke.js`](tests/smoke.js) to stub `**/nearest/v1/driving/**` (`distance: 1200.0`) and verify modal blocking + warning log; verified `py_compile`, `ruff check` (`0` errors), Chennai `HUB_EAST` inland snap (`[13.082273, 80.29381]`), and `npm run test:e2e` pass (`0` page/console errors; uncommitted).
+
+### Phase 12 (Docker Multi-Stage Containerization & Compose Orchestration)
+Parameterized `PORT` + `std::endl` log flushing in [`backend/main.cpp`](backend/main.cpp), `DB_HOST`/`DB_PORT`/`WS_PORT` + `SIGINT`/`SIGTERM` shutdown in [`gateway/server.js`](gateway/server.js), `DB_HOST`/`DB_PORT`/`SIM_CITY` in [`simulation/realistic_sim.py`](simulation/realistic_sim.py), and dynamic `wsHost` in [`frontend/index.html`](frontend/index.html) with localhost defaults intact.
+Added [`.dockerignore`](.dockerignore), multi-stage [`backend/Dockerfile`](backend/Dockerfile) (`74.9MB`), [`gateway/Dockerfile`](gateway/Dockerfile) (`170MB`), [`simulation/Dockerfile`](simulation/Dockerfile) + pinned [`simulation/requirements.txt`](simulation/requirements.txt) (`401MB`), [`frontend/Dockerfile`](frontend/Dockerfile) (`69.1MB`), and [`docker-compose.yml`](docker-compose.yml) with C++ TCP healthcheck.
+Verified `cmake --build`, `ruff check` (`0` diagnostics), `node -c`, `docker compose build`, `SIM_CITY="Chennai, India" docker compose up -d` (all 4 containers healthy/running, Chennai inland hubs, C++ `FLUSH`, Node WS link), `npm run test:e2e` (`SMOKE TEST PASSED`, `0` page/console errors), and `docker compose down` graceful WAL/WS shutdown (uncommitted).

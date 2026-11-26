@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
 #include <netinet/in.h>
@@ -52,7 +53,7 @@ void process_command(const std::string& message, int client_fd, KVStore& engine,
                     ++it;
                 }
             }
-            std::cout << "🔥 [SYS] Ledger truncated. Memory wiped. System flushed.\n";
+            std::cout << "🔥 [SYS] Ledger truncated. Memory wiped. System flushed." << std::endl;
         }
         else if (message == "SUBSCRIBE") {
             // Register socket for push events
@@ -60,7 +61,7 @@ void process_command(const std::string& message, int client_fd, KVStore& engine,
                 subscribers.push_back(client_fd);
             }
             send(client_fd, "OK\n", 3, MSG_NOSIGNAL);
-            std::cout << "📡 [PUB/SUB] Client " << client_fd << " registered to live data hose.\n";
+            std::cout << "📡 [PUB/SUB] Client " << client_fd << " registered to live data hose." << std::endl;
         }
         return;
     }
@@ -103,40 +104,52 @@ int main() {
     sigaction(SIGTERM, &sa, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
 
+    int port = 8080;
+    if (const char* env_port = std::getenv("PORT"); env_port != nullptr && env_port[0] != '\0') {
+        try {
+            int parsed = std::stoi(env_port);
+            if (parsed > 0 && parsed <= 65535) {
+                port = parsed;
+            }
+        } catch (...) {
+            std::cerr << "WARNING: Invalid PORT '" << env_port << "', falling back to 8080" << std::endl;
+        }
+    }
+
     KVStore engine;
     engine.load_from_disk();
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
-        std::cerr << "ERROR: Could not create socket!\n";
+        std::cerr << "ERROR: Could not create socket!" << std::endl;
         return 1;
     }
 
     // Prevents "Port already in use" errors on rapid restarts during TIME_WAIT
     int opt = 1;
     if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        std::cerr << "WARNING: setsockopt(SO_REUSEADDR) failed\n";
+        std::cerr << "WARNING: setsockopt(SO_REUSEADDR) failed" << std::endl;
     }
     set_nonblocking(server_fd);
 
     struct sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = INADDR_ANY;
-    address.sin_port = htons(8080);
+    address.sin_port = htons(static_cast<uint16_t>(port));
 
     if (bind(server_fd, (struct sockaddr*)&address, sizeof(address)) < 0) {
-        std::cerr << "ERROR: Port 8080 is blocked or in use!\n";
+        std::cerr << "ERROR: Port " << port << " is blocked or in use!" << std::endl;
         close(server_fd);
         return 1;
     }
 
     if (listen(server_fd, 100) < 0) {
-        std::cerr << "ERROR: Listen failed!\n";
+        std::cerr << "ERROR: Listen failed!" << std::endl;
         close(server_fd);
         return 1;
     }
 
-    std::cout << "Engine is listening on Port 8080 (Poll Event Loop Mode with Pub/Sub)...\n";
+    std::cout << "Engine is listening on Port " << port << " (Poll Event Loop Mode with Pub/Sub)..." << std::endl;
 
     std::vector<struct pollfd> pollfds;
     pollfds.push_back({server_fd, POLLIN, 0});
@@ -153,7 +166,7 @@ int main() {
             if (errno == EINTR) {
                 continue;
             }
-            std::cerr << "Poll error\n";
+            std::cerr << "Poll error" << std::endl;
             break;
         }
         if (ret == 0) {
@@ -214,7 +227,7 @@ int main() {
         }
     }
 
-    std::cout << "\n🛑 [SYS] Shutting down C++ engine gracefully and draining WAL...\n";
+    std::cout << "\n🛑 [SYS] Shutting down C++ engine gracefully and draining WAL..." << std::endl;
     for (const auto& pfd : pollfds) {
         close(pfd.fd);
     }

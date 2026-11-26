@@ -1148,7 +1148,11 @@
 
       let ws = null;
       try {
-        ws = new WebSocket("ws://localhost:3000");
+        const wsHost =
+          !window.location.hostname || window.location.hostname === "0.0.0.0"
+            ? "localhost"
+            : window.location.hostname;
+        ws = new WebSocket(`ws://${wsHost}:3000`);
         ws.onopen = () => {
           statusEl.innerText = "Live Telemetry Active";
           statusEl.style.color = "#00ffcc";

@@ -1,5 +1,6 @@
 import asyncio
 import math
+import os
 import random
 import signal
 import sys
@@ -10,8 +11,8 @@ from enum import Enum
 import aiohttp
 import cachetools
 
-HOST = "127.0.0.1"
-PORT = 8080
+HOST = os.getenv("DB_HOST", "127.0.0.1")
+PORT = int(os.getenv("DB_PORT", "8080"))
 
 CITY_BOUNDS = [25.5900, 25.6500, 85.1000, 85.2000]
 CITY_CENTER = [25.618, 85.135]
@@ -714,15 +715,19 @@ async def auto_order_generator(session: aiohttp.ClientSession) -> None:
 async def main() -> None:
     # --- DYNAMIC GEOLOCATION ---
     # Safe to block briefly before anything else starts
-    try:
-        if sys.stdin.isatty():
-            city = input("🌍 Enter a city name to simulate [Patna, India]: ").strip()
-        else:
+    env_city = os.getenv("SIM_CITY", "").strip()
+    if env_city:
+        city = env_city
+    else:
+        try:
+            if sys.stdin.isatty():
+                city = input("🌍 Enter a city name to simulate [Patna, India]: ").strip()
+            else:
+                city = "Patna, India"
+        except EOFError:
             city = "Patna, India"
-    except EOFError:
-        city = "Patna, India" 
-    if not city:
-        city = "Patna, India"
+        if not city:
+            city = "Patna, India"
 
     print(f"🛰️  Geolocating {city} via Nominatim OSINT...")
     
