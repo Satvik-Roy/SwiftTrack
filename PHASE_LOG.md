@@ -4,8 +4,13 @@
 
 ### Services, Commands & Ports
 - **One-Command Docker Launch:** `SIM_CITY="Patna, India" docker compose up -d --build` (teardown: `docker compose down`).
-| Service | Bare-Metal / Container Build | Ports / Network |
+- **Docs & Benchmarks:** [`README.md`](README.md); isolated benchmarks in [`benchmarks/`](benchmarks/) (`bench_spatial_grid.py`, `bench_cpp_broker.py` on `:18080`, `bench_e2e_fanout.js` on `:18081`/`:13001`).
+| Service | Bare-MetalBare-Metal / Container Build/ Container Build | Ports / Network |
 | --- | --- | --- |
+| C++ Broker & WAL Engine | `cd backend && ./engine` (`cmake -S backend -B backend/build && cmake --build backend/build -j`; `backend/Dockerfile` multi-stage `debian:bookworm-slim`) | TCP `PORT` (default `8080`, `INADDR_ANY`, `SO_REUSEADDR`, graceful `SIGINT`/`SIGTERM`, TCP healthcheck) |
+| Node.js Hydration Gateway | `node gateway/server.js` (`gateway/Dockerfile` `node:22-alpine`) | Upstream TCP `DB_HOST:DB_PORT` (`127.0.0.1:8080` / Docker `backend:8080`), WebSocket `WS_PORT` (`3000`) |
+| Python Async Physics Engine | `./venv/bin/python simulation/realistic_sim.py` (`simulation/Dockerfile` `python:3.12-slim`, `PYTHONUNBUFFERED=1`) | Upstream TCP `DB_HOST:DB_PORT`; `SIM_CITY` env override; HTTP Nominatim (`timeout=3.0`) & OSRM (`timeout=3.0`/`2.0`, `LAND_MASK_CACHE` 4000) |
+| Frontend Static Server | `python3 -m http.server 8000 --directory frontend` (`frontend/Dockerfile` `nginx:alpine`) | HTTP `8000` (dynamic `ws://${wsHost}:3000`; OSRM `nearest` click guard `timeout=1.5s`) |
 | C++ Broker & WAL Engine | `cd backend && ./engine` (`cmake -S backend -B backend/build && cmake --build backend/build -j`; `backend/Dockerfile` multi-stage `debian:bookworm-slim`) | TCP `PORT` (default `8080`, `INADDR_ANY`, `SO_REUSEADDR`, graceful `SIGINT`/`SIGTERM`, TCP healthcheck) |
 | Node.js Hydration Gateway | `node gateway/server.js` (`gateway/Dockerfile` `node:22-alpine`) | Upstream TCP `DB_HOST:DB_PORT` (`127.0.0.1:8080` / Docker `backend:8080`), WebSocket `WS_PORT` (`3000`) |
 | Python Async Physics Engine | `./venv/bin/python simulation/realistic_sim.py` (`simulation/Dockerfile` `python:3.12-slim`, `PYTHONUNBUFFERED=1`) | Upstream TCP `DB_HOST:DB_PORT`; `SIM_CITY` env override; HTTP Nominatim (`timeout=3.0`) & OSRM (`timeout=3.0`/`2.0`, `LAND_MASK_CACHE` 4000) |
@@ -33,7 +38,7 @@
 
 ## Verified Code Gaps (Open)
 - **C++ compiler warnings (`-O3 -Wall -Wextra` via CMake):** **0 warnings** in `backend/KVStore.cpp` and `backend/main.cpp`.
-- **Python static & syntax checks (`ruff check`, `py_compile`):** **0 errors / 0 warnings** in `simulation/realistic_sim.py`.
+- **Python static & syntax checks (`ruff check`, `py_compile`):** **0 errors / 0 warnings** in `simulation/realistic_sim.py` and `benchmarks/`.
 - **`HEATMAP_DATA CLEAR` handling (`frontend/index.html`):** `realistic_sim.py` emits `SET HEATMAP_DATA CLEAR\n` when zero active orders exist, whereas `frontend/index.html` checks `if (!pointsStr) return;` without clearing `heatLayer` on `"CLEAR"`.
 - *(Closed in Phase 11.5: Land/water spatial mask & OSRM road snapping for hubs, riders, auto orders, and manual click placement.)*
 
@@ -78,3 +83,8 @@ Extended [`tests/smoke.js`](tests/smoke.js) to stub `**/nearest/v1/driving/**` (
 Parameterized `PORT` + `std::endl` log flushing in [`backend/main.cpp`](backend/main.cpp), `DB_HOST`/`DB_PORT`/`WS_PORT` + `SIGINT`/`SIGTERM` shutdown in [`gateway/server.js`](gateway/server.js), `DB_HOST`/`DB_PORT`/`SIM_CITY` in [`simulation/realistic_sim.py`](simulation/realistic_sim.py), and dynamic `wsHost` in [`frontend/index.html`](frontend/index.html) with localhost defaults intact.
 Added [`.dockerignore`](.dockerignore), multi-stage [`backend/Dockerfile`](backend/Dockerfile) (`74.9MB`), [`gateway/Dockerfile`](gateway/Dockerfile) (`170MB`), [`simulation/Dockerfile`](simulation/Dockerfile) + pinned [`simulation/requirements.txt`](simulation/requirements.txt) (`401MB`), [`frontend/Dockerfile`](frontend/Dockerfile) (`69.1MB`), and [`docker-compose.yml`](docker-compose.yml) with C++ TCP healthcheck.
 Verified `cmake --build`, `ruff check` (`0` diagnostics), `node -c`, `docker compose build`, `SIM_CITY="Chennai, India" docker compose up -d` (all 4 containers healthy/running, Chennai inland hubs, C++ `FLUSH`, Node WS link), `npm run test:e2e` (`SMOKE TEST PASSED`, `0` page/console errors), and `docker compose down` graceful WAL/WS shutdown (uncommitted).
+
+### Phase 13 (Isolated Benchmarks & Portfolio Technical Documentation)
+Added 3 isolated `/tmp`-backed benchmarks: [`benchmarks/bench_spatial_grid.py`](benchmarks/bench_spatial_grid.py), [`benchmarks/bench_cpp_broker.py`](benchmarks/bench_cpp_broker.py) (`PORT=18080`), and [`benchmarks/bench_e2e_fanout.js`](benchmarks/bench_e2e_fanout.js) (`DB_PORT=18081`, `WS_PORT=13001`) with `SIGTERM` cleanup.
+Measured `SpatialGrid` speedup up to `6.61x` at `N=2500` (`5.72x` at `N=10000`), C++ broker `39,229.3 ops/s` across 20 clients (`100.00%` Pub/Sub delivery, `8.96 MB` peak `VmHWM`), and `229,256.1 frames/sec` E2E fan-out with `1.525 ms` `SYNC` hydration (1,001 keys).
+Authored [`README.md`](README.md) with Mermaid architecture diagram, Docker/bare-metal quick start, engineering highlights, and measured benchmark/container tables; verified `ruff check benchmarks/` and `node -c benchmarks/bench_e2e_fanout.js` (`0` errors; uncommitted).
