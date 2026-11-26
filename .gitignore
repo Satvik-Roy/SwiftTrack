@@ -1,1 +1,10 @@
 venv/
+node_modules/
+gateway/node_modules/
+backend/engine
+backend/ledger.txt
+skills/
+backend/server
+backend/ledger_temp.txt
+__pycache__/
+*.pyc

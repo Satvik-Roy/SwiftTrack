@@ -27,3 +27,5 @@ Follow these strict guardrails:
 ## 5. Architectural Respect
 - Do not introduce heavy new dependencies without explicit permission.
 - The Python engine is the Source of Truth. The Frontend is a "dumb" visualizer. Do not put physics logic in the Javascript.
+
+At the end of any completed and verified phase/milestone, do not summarize in chat alone—update the top Live Snapshot in PHASE_LOG.md and append a concise phase entry (max 12 lines) with commit/verification status.
