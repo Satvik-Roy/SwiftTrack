@@ -2,7 +2,9 @@ venv/
 node_modules/
 gateway/node_modules/
 backend/engine
+backend/build/
 backend/ledger.txt
+compile_commands.json
 skills/
 backend/server
 backend/ledger_temp.txt

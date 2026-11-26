@@ -1,11 +1,11 @@
 import asyncio
 import math
 import random
-import time
 import signal
-from enum import Enum
+import sys
+import time
 from dataclasses import dataclass
-from typing import Optional, List, Tuple, Dict, Any, Set
+from enum import Enum
 
 import aiohttp
 import cachetools
@@ -22,8 +22,8 @@ LOGISTICS_NODES = {}
 
 # --- THE OSRM RATE LIMIT FIX ---
 ROUTE_CACHE: cachetools.LRUCache = cachetools.LRUCache(maxsize=5000)
-ROUTE_CACHE_LOCK: Optional[asyncio.Lock] = None
-TELEMETRY_QUEUE: Optional["asyncio.Queue[str]"] = None
+ROUTE_CACHE_LOCK: asyncio.Lock | None = None
+TELEMETRY_QUEUE: asyncio.Queue[str] | None = None
 
 
 class CircuitState(Enum):
@@ -83,10 +83,10 @@ class DeliveryOrder:
 
 class SpatialGrid:
     def __init__(self) -> None:
-        self.grid: Dict[Tuple[int, int], Set[str]] = {}
-        self.orders: Dict[str, DeliveryOrder] = {}
+        self.grid: dict[tuple[int, int], set[str]] = {}
+        self.orders: dict[str, DeliveryOrder] = {}
 
-    def _get_cell(self, lat: float, lon: float) -> Tuple[int, int]:
+    def _get_cell(self, lat: float, lon: float) -> tuple[int, int]:
         return (int(lat * 100), int(lon * 100))
 
     def add_order(self, order: DeliveryOrder) -> None:
@@ -106,7 +106,7 @@ class SpatialGrid:
                     del self.grid[cell]
             del self.orders[order_id]
 
-    def get_nearby_orders(self, lat: float, lon: float) -> List[DeliveryOrder]:
+    def get_nearby_orders(self, lat: float, lon: float) -> list[DeliveryOrder]:
         center_cell = self._get_cell(lat, lon)
         nearby = []
         for dlat in [-1, 0, 1]:
@@ -121,10 +121,10 @@ class SpatialGrid:
 @dataclass
 class GlobalState:
     unclaimed_grid: SpatialGrid
-    rally_lat: Optional[float] = None
-    rally_lon: Optional[float] = None
-    hotzone_lat: Optional[float] = None
-    hotzone_lon: Optional[float] = None
+    rally_lat: float | None = None
+    rally_lon: float | None = None
+    hotzone_lat: float | None = None
+    hotzone_lon: float | None = None
 
 
 async def send_to_db(message: str) -> None:
@@ -146,7 +146,7 @@ async def send_to_db(message: str) -> None:
             pass
 
 
-async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
+async def telemetry_flusher(queue: asyncio.Queue[str]) -> None:
     """Dedicated background task extracting from the queue and streaming to C++."""
     reader = None
     writer = None
@@ -157,7 +157,7 @@ async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
             if writer is None or writer.is_closing():
                 try:
                     reader, writer = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), timeout=2.0)
-                except Exception as e:
+                except (OSError, asyncio.TimeoutError) as e:
                     print(f"[FLUSHER] Reconnect failed: {e}")
                     queue.task_done()
                     await asyncio.sleep(1)
@@ -177,8 +177,8 @@ async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
                     writer.close()
                     try:
                         await writer.wait_closed()
-                    except Exception:
-                        pass
+                    except OSError as close_err:
+                        print(f"[FLUSHER WARN] Socket close error: {close_err}")
                 writer = None
             finally:
                 queue.task_done()
@@ -187,8 +187,8 @@ async def telemetry_flusher(queue: "asyncio.Queue[str]") -> None:
             try:
                 writer.close()
                 await writer.wait_closed()
-            except Exception:
-                pass
+            except OSError as close_err:
+                print(f"[FLUSHER WARN] Shutdown close error: {close_err}")
         raise
 
 
@@ -252,7 +252,7 @@ async def fetch_global_state() -> GlobalState:
     return state
 
 
-async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start_lon: float, end_lat: float, end_lon: float) -> Tuple[List[List[float]], float]:
+async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start_lon: float, end_lat: float, end_lon: float) -> tuple[list[list[float]], float]:
     cache_key = f"{start_lat:.3f},{start_lon:.3f}-{end_lat:.3f},{end_lon:.3f}"
 
     if ROUTE_CACHE_LOCK:
@@ -298,7 +298,7 @@ async def get_osrm_route(session: aiohttp.ClientSession, start_lat: float, start
     return [[start_lon, start_lat], [end_lon, end_lat]], duration
 
 
-async def get_smart_route(session: aiohttp.ClientSession, start_lat: float, start_lon: float, end_lat: float, end_lon: float) -> Tuple[List[List[float]], float]:
+async def get_smart_route(session: aiohttp.ClientSession, start_lat: float, start_lon: float, end_lat: float, end_lon: float) -> tuple[list[list[float]], float]:
     route, duration = await get_osrm_route(session, start_lat, start_lon, end_lat, end_lon)
 
     intersects_traffic = False
@@ -325,7 +325,7 @@ async def get_smart_route(session: aiohttp.ClientSession, start_lat: float, star
 
 
 # --- THE GANGES GEOFENCE ---
-def get_valid_land_coord() -> Tuple[float, float]:
+def get_valid_land_coord() -> tuple[float, float]:
     lat = random.uniform(CITY_BOUNDS[0], CITY_BOUNDS[1])
     lon = random.uniform(CITY_BOUNDS[2], CITY_BOUNDS[3])
     return lat, lon
@@ -338,7 +338,7 @@ class Rider:
         self.current_lat = 0.0
         self.current_lon = 0.0
 
-    async def drive_route(self, route_coords: List[List[float]], is_premium: bool = False, tier_override: Optional[str] = None) -> None:
+    async def drive_route(self, route_coords: list[list[float]], is_premium: bool = False, tier_override: str | None = None) -> None:
         self.current_lat, self.current_lon = route_coords[0][1], route_coords[0][0]
         route_string = ";".join([f"{wp[1]:.5f},{wp[0]:.5f}" for wp in route_coords])
 
@@ -382,7 +382,7 @@ class Rider:
         await asyncio.sleep(random.uniform(0.1, 3.0))
 
         if self.is_qrt:
-            hub_name, hub_coords = random.choice(list(LOGISTICS_NODES.items()))
+            _, hub_coords = random.choice(list(LOGISTICS_NODES.items()))
             self.current_lat, self.current_lon = hub_coords[0], hub_coords[1]
         else:
             self.current_lat, self.current_lon = get_valid_land_coord()
@@ -437,7 +437,7 @@ class Rider:
                 continue
 
             # --- THE BACKPACK LOGIC ---
-            backpack: List[DeliveryOrder] = []
+            backpack: list[DeliveryOrder] = []
             all_orders = list(state.unclaimed_grid.orders.values())
 
             manual_orders = [o for o in all_orders if o.id.startswith("MANUAL-")]
@@ -475,7 +475,7 @@ class Rider:
                     break
 
                 if backpack:
-                    hub_name, hub_coords = min(
+                    _, hub_coords = min(
                         LOGISTICS_NODES.items(),
                         key=lambda x: math.sqrt(
                             (self.current_lat - x[1][0]) ** 2 + (self.current_lon - x[1][1]) ** 2
@@ -484,7 +484,7 @@ class Rider:
                 elif state.hotzone_lat and random.random() > 0.5:
                     hub_coords = [state.hotzone_lat, state.hotzone_lon] # type: ignore
                 else:
-                    hub_name, hub_coords = random.choice(list(LOGISTICS_NODES.items()))
+                    _, hub_coords = random.choice(list(LOGISTICS_NODES.items()))
 
                 route_to_hub, _ = await get_smart_route(
                     session, self.current_lat, self.current_lon, hub_coords[0], hub_coords[1]
@@ -556,8 +556,8 @@ class Rider:
 
 async def simulate_heatmap() -> None:
     try:
-        from sklearn.cluster import DBSCAN
         import numpy as np
+        from sklearn.cluster import DBSCAN
     except ImportError:
         print("Scikit-learn or numpy missing. Heatmap clustering disabled.")
         return
@@ -566,46 +566,43 @@ async def simulate_heatmap() -> None:
         try:
             state = await fetch_global_state()
             active_orders = list(state.unclaimed_grid.orders.values())
-            
+
             if len(active_orders) > 0:
                 coords = [[order.lat, order.lon] for order in active_orders]
                 heatmap_str = ";".join([f"{o.lat:.5f},{o.lon:.5f}" for o in active_orders])
                 await send_to_db(f"SET HEATMAP_DATA {heatmap_str}\n")
-                
-                # Run DBSCAN
-                X = np.array(coords)
-                db = DBSCAN(eps=0.012, min_samples=3).fit(X)
+
+                # Single authoritative DBSCAN surge & hotzone controller
+                points = np.array(coords)
+                db = DBSCAN(eps=0.012, min_samples=3).fit(points)
                 labels = db.labels_
-                
+
                 unique_labels = set(labels)
-                if -1 in unique_labels:
-                    unique_labels.remove(-1)
-                
+                unique_labels.discard(-1)
+
                 if len(unique_labels) > 0:
-                    # Find the largest cluster
-                    largest_cluster = max(unique_labels, key=lambda l: list(labels).count(l))
-                    cluster_points = X[labels == largest_cluster]
+                    largest_cluster = max(unique_labels, key=lambda lbl: list(labels).count(lbl))
+                    cluster_points = points[labels == largest_cluster]
                     centroid = cluster_points.mean(axis=0)
-                    
-                    await send_to_db(f'SET SURGE_STATE {{"active": true, "multiplier": 1.8}}\n')
+
+                    await send_to_db('SET SURGE_STATE {"active": true, "multiplier": 1.8}\n')
                     await send_to_db(f"SET HOTZONE {centroid[0]:.5f},{centroid[1]:.5f}\n")
                 else:
-                    await send_to_db(f'SET SURGE_STATE {{"active": false, "multiplier": 1.0}}\n')
+                    await send_to_db('SET SURGE_STATE {"active": false, "multiplier": 1.0}\n')
                     await send_to_db("SET HOTZONE CLEAR\n")
             else:
                 await send_to_db("SET HEATMAP_DATA CLEAR\n")
-                await send_to_db(f'SET SURGE_STATE {{"active": false, "multiplier": 1.0}}\n')
+                await send_to_db('SET SURGE_STATE {"active": false, "multiplier": 1.0}\n')
                 await send_to_db("SET HOTZONE CLEAR\n")
-                
-        except Exception as e:
-            print(f"Heatmap simulation error: {e}")
-            
+
+        except (OSError, ValueError, RuntimeError) as e:
+            print(f"[HEATMAP ERROR] Clustering failure: {e}")
+
         await asyncio.sleep(5)
 
 
-async def demand_predictor_loop() -> None:
-    density_threshold = 2
-
+async def auto_order_generator() -> None:
+    """Spawns synthetic AUTO-SYS orders; SURGE_STATE is emitted exclusively by simulate_heatmap()."""
     while True:
         await asyncio.sleep(random.uniform(5.0, 10.0))
 
@@ -613,25 +610,11 @@ async def demand_predictor_loop() -> None:
         auto_lat, auto_lon = get_valid_land_coord()
         await send_to_db(f"SET {auto_id} {auto_lat:.5f},{auto_lon:.5f},STD\n")
 
-        state = await fetch_global_state()
-
-        surge_active = False
-        for cell, orders in state.unclaimed_grid.grid.items():
-            if len(orders) >= density_threshold:
-                surge_active = True
-                break
-
-        if surge_active:
-            await send_to_db('SET SURGE_STATE {"active": true, "multiplier": 1.8}\n')
-        else:
-            await send_to_db('SET SURGE_STATE {"active": false, "multiplier": 1.0}\n')
-
 
 async def main() -> None:
     # --- DYNAMIC GEOLOCATION ---
     # Safe to block briefly before anything else starts
     try:
-        import sys
         if sys.stdin.isatty():
             city = input("🌍 Enter a city name to simulate [Patna, India]: ").strip()
         else:
@@ -643,7 +626,7 @@ async def main() -> None:
 
     print(f"🛰️  Geolocating {city} via Nominatim OSINT...")
     
-    global CITY_BOUNDS, CITY_CENTER, LOGISTICS_NODES, TRAFFIC_ZONE
+    global CITY_BOUNDS, CITY_CENTER, TRAFFIC_ZONE
     async with aiohttp.ClientSession() as session:
         headers = {"User-Agent": "SwiftTrack-Agent/1.0"}
         async with session.get(f"https://nominatim.openstreetmap.org/search?q={city}&format=json", headers=headers) as resp:
@@ -717,7 +700,7 @@ async def main() -> None:
                 background_tasks.append(asyncio.create_task(rider.update_loop(session)))
 
             background_tasks.append(asyncio.create_task(simulate_heatmap()))
-            background_tasks.append(asyncio.create_task(demand_predictor_loop()))
+            background_tasks.append(asyncio.create_task(auto_order_generator()))
 
             flusher_task = asyncio.create_task(telemetry_flusher(TELEMETRY_QUEUE))
 

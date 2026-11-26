@@ -5,18 +5,18 @@
 ### Services, Commands & Ports
 | Service | Run Command | Ports / Network |
 | --- | --- | --- |
-| C++ Broker & WAL Engine | `cd backend && ./engine` (build: `g++ -O3 -std=c++17 -Wall backend/main.cpp backend/KVStore.cpp -pthread -o backend/engine`) | TCP `8080` (`INADDR_ANY`) |
+| C++ Broker & WAL Engine | `cd backend && ./engine` (build: `cmake -S backend -B backend/build && cmake --build backend/build -j`) | TCP `8080` (`INADDR_ANY`, `SO_REUSEADDR`, graceful `SIGINT`/`SIGTERM`) |
 | Node.js Hydration Gateway | `node gateway/server.js` | Upstream TCP `127.0.0.1:8080`, WebSocket `3000` |
 | Python Async Physics Engine | `./venv/bin/python simulation/realistic_sim.py` | Upstream TCP `127.0.0.1:8080`; HTTP to Nominatim & OSRM (`timeout=3.0`) |
 | Frontend Static Server | `python3 -m http.server 8000 --directory frontend` | HTTP `8000` (connects to `ws://localhost:3000`) |
 
 ### Active Wire Protocols
 - **TCP (`backend/main.cpp`, `\n`-delimited):**
-  - `SET <key> <value>\n` -> writes RAM + async WAL `ledger.txt`, replies `OK\n`, broadcasts `SET <key> <value>\n` to `SUBSCRIBE`rs.
+  - `SET <key> <value>\n` -> writes RAM + async WAL `ledger.txt` (serialized by `disk_mtx`), replies `OK\n`, broadcasts `SET <key> <value>\n` to `SUBSCRIBE`rs.
   - `GET <key>\n` -> replies `<value>\n` or `NOT_FOUND\n`.
   - `GET_ALL\n` -> replies `key1 val1|key2 val2|...\n`.
   - `SUBSCRIBE\n` -> adds socket fd to `subscribers`, replies `OK\n`.
-  - `FLUSH\n` -> clears RAM store + `wal_queue`, truncates `ledger.txt`, replies `RESET\n` and broadcasts `RESET\n` to `subscribers`.
+  - `FLUSH\n` -> clears RAM store, drains `wal_queue`, resets `operation_count = 0`, truncates `ledger.txt` under `disk_mtx`, replies & broadcasts `RESET\n`.
 - **WebSocket (`gateway/server.js` <-> `frontend/index.html` on `:3000`):**
   - Server -> Client on connect: `SYNC <JSON of localStateCache>`
   - Server -> Client delta: `SET <key> <value>` (replayed verbatim from C++ `SUBSCRIBE` stream)
@@ -27,13 +27,14 @@
   - `HUB_*` (`HUB_NORTH`, `HUB_CENTRAL`, `HUB_SOUTH`, `HUB_WEST`, `HUB_EAST` -> `lat,lon`)
   - `R-<id>_loc` (`lat,lon,<CLEAR|TRAFFIC|IDLE>,<STD|PRM|QRT>`), `R-<id>_route` (`lat1,lon1;...` or `CLEAR`)
   - `MANUAL-<id>` / `AUTO-<id>` (`lat,lon,<STD|MED|COLD>[,CLAIMED|DONE|UNCLAIMED]`), `<ORDER_ID>_ETA` (`<minutes>`)
-  - `RALLY` (`lat,lon`), `SURGE_STATE` (`{"active": <bool>, "multiplier": <float>}` or `"ON"`), `HEATMAP_DATA` (`lat,lon;...` or `CLEAR`)
-  - `HOTZONE` (`lat,lon` or `CLEAR`, rendered as a pulsing non-interactive `#ff00aa` `L.circle` in `frontend/index.html`)
+  - `RALLY` (`lat,lon`), `SURGE_STATE` (`{"active": <bool>, "multiplier": <float>}` from DBSCAN `simulate_heatmap()`), `HEATMAP_DATA` (`lat,lon;...` or `CLEAR`)
+  - `HOTZONE` (`lat,lon` or `CLEAR`, rendered as a pulsing non-interactive `#ff00aa` `L.circle`rendered as a pulsing non-interactive `#ff00aa` `L.circle` in `frontend/index.html``frontend/index.html`)
 
 ## Verified Code Gaps (Open)
-- **C++ compiler warnings (`g++ -Wall`):** **0 warnings** in `backend/KVStore.cpp` and `backend/main.cpp` (verified with `g++ -O3 -std=c++17 -Wall`).
+- **C++ compiler warnings (`-O3 -Wall -Wextra` via CMake):** **0 warnings** in `backend/KVStore.cpp` and `backend/main.cpp`.
+- **Python static & syntax checks (`ruff check`, `py_compile`):** **0 errors / 0 warnings** in `simulation/realistic_sim.py`.
 - **`HEATMAP_DATA CLEAR` handling (`frontend/index.html`):** `realistic_sim.py` emits `SET HEATMAP_DATA CLEAR\n` when zero active orders exist, whereas `frontend/index.html` checks `if (!pointsStr) return;` without clearing `heatLayer` on `"CLEAR"`.
-- *(Closed in Phase 10: `gateway/server.js` + `frontend/index.html` `RESET` pipeline, `HOTZONE` rendering, `addLog()` 50-node DOM cap, and `leaflet.heat@0.2.0` UMD pinning.)*
+- *(Closed in Phase 11: `KVStore` `disk_mtx` I/O serialization & joinable `stop_flag` destructor, `main.cpp` `SIGINT`/`SIGTERM` shutdown, CMake + `compile_commands.json`, and removal of duplicate `SURGE_STATE` density loop.)*
 
 ---
 
@@ -58,3 +59,10 @@ Pinned [`frontend/index.html`](frontend/index.html) to `https://unpkg.com/leafle
 Wired `RESET` end-to-end across [`gateway/server.js`](gateway/server.js) (`localStateCache = {}` + WS broadcast) and [`frontend/index.html`](frontend/index.html) (`resetWorldState()` clearing all Leaflet layers, state maps, ledger DOM, and fleet count).
 Added pulsing non-interactive `HOTZONE` `L.circle` rendering/clearing, capped `addLog()` at 50 `<li>` nodes, and upgraded rider markers to tier-specific directional inline SVGs (`STD` cyan, `QRT` pulsing amber, `PRM` crimson) with clean inner-SVG rotation.
 Expanded [`tests/smoke.js`](tests/smoke.js) and verified `npm run test:e2e` passes (`0` page/console errors, `L.heatLayer`, `5` hubs, real-time order mount, directional SVGs, `HOTZONE`, 50-log cap, and `RESET`) plus live TCP `FLUSH` -> WS `RESET` propagation.
+
+### Phase 11 (C++ Concurrency/Shutdown Hardening, CMake Tooling & Python Surge Consolidation)
+Hardened [`backend/KVStore.h`](backend/KVStore.h) & [`backend/KVStore.cpp`](backend/KVStore.cpp) with `disk_mtx` serializing `disk_flusher()`, `compact_log()`, `flush_all()` (`operation_count = 0`), and `load_from_disk()`, plus `std::atomic<bool> stop_flag` and WAL-draining join in `~KVStore()`.
+Updated [`backend/main.cpp`](backend/main.cpp) with `SO_REUSEADDR` checks, `sigaction` (`SIGINT`/`SIGTERM`) setting `g_running = 0`, 500ms `poll()` timeout, and clean socket/WAL shutdown (`SIGTERM` exit code `0`).
+Added [`backend/CMakeLists.txt`](backend/CMakeLists.txt) (`-O3 -Wall -Wextra`, `CMAKE_EXPORT_COMPILE_COMMANDS ON`), symlinked root `compile_commands.json`, and updated [`.gitignore`](.gitignore) (`backend/build/`, `compile_commands.json`).
+Consolidated `SURGE_STATE` exclusively into DBSCAN `simulate_heatmap()`, replaced duplicate `demand_predictor_loop()` with `auto_order_generator()`, and resolved all `ruff` / `py_compile` warnings (`0` errors).
+Verified clean CMake build (`0` warnings), `SIGTERM` shutdown (exit `0`), `ruff check` (`0` errors), and fresh 4-service stack `npm run test:e2e` pass (`0` page/console errors).

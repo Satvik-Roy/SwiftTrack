@@ -1,10 +1,11 @@
 #pragma once
-#include <string>
-#include <unordered_map>
-#include <mutex>
-#include <thread>
-#include <queue>
+#include <atomic>
 #include <condition_variable>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+#include <unordered_map>
 
 struct WriteOperation {
     std::string key;
@@ -14,15 +15,18 @@ struct WriteOperation {
 class KVStore {
 private:
     std::unordered_map<std::string, std::string> store;
-    std::mutex mtx; 
+    std::mutex mtx;
 
     std::queue<WriteOperation> wal_queue;
     std::mutex queue_mtx;
     std::condition_variable queue_cv;
+
+    std::mutex disk_mtx;
     std::thread disk_flusher_thread;
-    bool stop_flusher;
+    std::atomic<bool> stop_flag;
     int operation_count;
 
+    void compact_log_locked();
     void compact_log();
     void disk_flusher();
 
