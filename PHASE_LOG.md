@@ -7,8 +7,8 @@
 | --- | --- | --- |
 | C++ Broker & WAL Engine | `cd backend && ./engine` (build: `cmake -S backend -B backend/build && cmake --build backend/build -j`) | TCP `8080` (`INADDR_ANY`, `SO_REUSEADDR`, graceful `SIGINT`/`SIGTERM`) |
 | Node.js Hydration Gateway | `node gateway/server.js` | Upstream TCP `127.0.0.1:8080`, WebSocket `3000` |
-| Python Async Physics Engine | `./venv/bin/python simulation/realistic_sim.py` | Upstream TCP `127.0.0.1:8080`; HTTP to Nominatim & OSRM (`timeout=3.0`) |
-| Frontend Static Server | `python3 -m http.server 8000 --directory frontend` | HTTP `8000` (connects to `ws://localhost:3000`) |
+| Python Async Physics Engine | `./venv/bin/python simulation/realistic_sim.py` | Upstream TCP `127.0.0.1:8080`; HTTP to Nominatim (`timeout=3.0`) & OSRM `route`/`nearest` (`timeout=3.0`/`2.0`, `LAND_MASK_CACHE` 4000 cells) |
+| Frontend Static Server | `python3 -m http.server 8000 --directory frontend` | HTTP `8000` (connects to `ws://localhost:3000`; OSRM `nearest` click guard `timeout=1.5s`) |
 
 ### Active Wire Protocols
 - **TCP (`backend/main.cpp`, `\n`-delimited):**
@@ -24,17 +24,17 @@
   - Client -> Server pass-through: `SET MANUAL-<n> <lat>,<lon>,<STD|MED|COLD>\n`, `SET RALLY <lat>,<lon>\n`, `SET SURGE_STATE {"active": <bool>, "multiplier": <float>}\n`
 - **Telemetry Keys / Prefixes:**
   - `CITY_CENTER` (`lat,lon`), `CITY_BOUNDS` (`min_lat,max_lat,min_lon,max_lon`), `TRAFFIC_ZONE` (`lat,lon,radius`)
-  - `HUB_*` (`HUB_NORTH`, `HUB_CENTRAL`, `HUB_SOUTH`, `HUB_WEST`, `HUB_EAST` -> `lat,lon`)
+  - `HUB_*` (`HUB_NORTH`, `HUB_CENTRAL`, `HUB_SOUTH`, `HUB_WEST`, `HUB_EAST` -> `lat,lon`, road-snapped on startup via `resolve_land_hub`)
   - `R-<id>_loc` (`lat,lon,<CLEAR|TRAFFIC|IDLE>,<STD|PRM|QRT>`), `R-<id>_route` (`lat1,lon1;...` or `CLEAR`)
   - `MANUAL-<id>` / `AUTO-<id>` (`lat,lon,<STD|MED|COLD>[,CLAIMED|DONE|UNCLAIMED]`), `<ORDER_ID>_ETA` (`<minutes>`)
   - `RALLY` (`lat,lon`), `SURGE_STATE` (`{"active": <bool>, "multiplier": <float>}` from DBSCAN `simulate_heatmap()`), `HEATMAP_DATA` (`lat,lon;...` or `CLEAR`)
-  - `HOTZONE` (`lat,lon` or `CLEAR`, rendered as a pulsing non-interactive `#ff00aa` `L.circle`rendered as a pulsing non-interactive `#ff00aa` `L.circle` in `frontend/index.html``frontend/index.html`)
+  - `HOTZONE` (`lat,lon` or `CLEAR`, rendered as a pulsing non-interactive `#ff00aa` `L.circle` in `frontend/index.html`)
 
 ## Verified Code Gaps (Open)
 - **C++ compiler warnings (`-O3 -Wall -Wextra` via CMake):** **0 warnings** in `backend/KVStore.cpp` and `backend/main.cpp`.
 - **Python static & syntax checks (`ruff check`, `py_compile`):** **0 errors / 0 warnings** in `simulation/realistic_sim.py`.
 - **`HEATMAP_DATA CLEAR` handling (`frontend/index.html`):** `realistic_sim.py` emits `SET HEATMAP_DATA CLEAR\n` when zero active orders exist, whereas `frontend/index.html` checks `if (!pointsStr) return;` without clearing `heatLayer` on `"CLEAR"`.
-- *(Closed in Phase 11: `KVStore` `disk_mtx` I/O serialization & joinable `stop_flag` destructor, `main.cpp` `SIGINT`/`SIGTERM` shutdown, CMake + `compile_commands.json`, and removal of duplicate `SURGE_STATE` density loop.)*
+- *(Closed in Phase 11.5: Land/water spatial mask & OSRM road snapping for hubs, riders, auto orders, and manual click placement.)*
 
 ---
 
@@ -66,3 +66,9 @@ Updated [`backend/main.cpp`](backend/main.cpp) with `SO_REUSEADDR` checks, `siga
 Added [`backend/CMakeLists.txt`](backend/CMakeLists.txt) (`-O3 -Wall -Wextra`, `CMAKE_EXPORT_COMPILE_COMMANDS ON`), symlinked root `compile_commands.json`, and updated [`.gitignore`](.gitignore) (`backend/build/`, `compile_commands.json`).
 Consolidated `SURGE_STATE` exclusively into DBSCAN `simulate_heatmap()`, replaced duplicate `demand_predictor_loop()` with `auto_order_generator()`, and resolved all `ruff` / `py_compile` warnings (`0` errors).
 Verified clean CMake build (`0` warnings), `SIGTERM` shutdown (exit `0`), `ruff check` (`0` errors), and fresh 4-service stack `npm run test:e2e` pass (`0` page/console errors).
+
+### Phase 11.5 (Land/Water Spatial Mask & OSRM Road Snapping)
+Added bounded `LAND_MASK_CACHE` (`LRUCache(4000)` + `asyncio.Lock`), `snap_to_drivable_land()`, `resolve_land_hub()`, and async `get_valid_land_coord()` in [`simulation/realistic_sim.py`](simulation/realistic_sim.py) using OSRM `nearest/v1/driving` (`2.0s` timeout, `max_dist_m=250.0`, `OSRM_CIRCUIT_BREAKER`-aware).
+Snapped all 5 startup hubs (`resolve_land_hub` rotating/stepping inland on water hits) plus rider spawns and `auto_order_generator()` targets onto verified road coordinates with verified-hub fallback jitter.
+Updated [`frontend/index.html`](frontend/index.html) `map.on("click")` with an `AbortController` (`1.5s`) OSRM `nearest` check rejecting `distance > 250` clicks with a warning log + 1.5s popup and snapping valid clicks to roads.
+Extended [`tests/smoke.js`](tests/smoke.js) to stub `**/nearest/v1/driving/**` (`distance: 1200.0`) and verify modal blocking + warning log; verified `py_compile`, `ruff check` (`0` errors), Chennai `HUB_EAST` inland snap (`[13.082273, 80.29381]`), and `npm run test:e2e` pass (`0` page/console errors; uncommitted).

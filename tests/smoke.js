@@ -24,7 +24,7 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
 
   console.log(`Navigating to ${URL}...`);
   await page.goto(URL, { waitUntil: "load" });
-  await page.waitForTimeout(3000);
+  await page.waitForTimeout(3500);
 
   // 1. Verify Leaflet pane, tiles, and L.heatLayer UMD load
   const mountCheck = await page.evaluate(() => {
@@ -164,7 +164,46 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`HOTZONE check failed: ${JSON.stringify(hotzoneCheck)}`);
   }
 
-  // 6. Verify addLog() caps ledgerEl.children.length <= 50
+  // 6. Verify water/non-drivable click rejection via stubbed OSRM nearest distance > 250m
+  let nearestIntercepted = false;
+  await page.route("**/nearest/v1/driving/**", async (route) => {
+    nearestIntercepted = true;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        code: "Ok",
+        waypoints: [{ distance: 1200.0, location: [85.12, 25.61] }],
+      }),
+    });
+  });
+
+  await page.evaluate(() => {
+    map.closePopup();
+    map.fire("click", { latlng: map.getCenter() });
+  });
+  await page.waitForSelector(".leaflet-popup-content", { timeout: 3000 });
+
+  const waterCheck = await page.evaluate(() => {
+    const popupEl = document.querySelector(".leaflet-popup-content");
+    const popupText = popupEl ? popupEl.textContent.trim() : "";
+    const hasCargoButtons = popupEl ? popupEl.querySelectorAll("button").length > 0 : false;
+    const latestLog = ledgerEl.firstElementChild ? ledgerEl.firstElementChild.textContent : "";
+    return { popupText, hasCargoButtons, latestLog };
+  });
+  await page.unroute("**/nearest/v1/driving/**");
+  console.log("Water rejection click check:", { nearestIntercepted, ...waterCheck });
+
+  if (
+    !nearestIntercepted ||
+    waterCheck.hasCargoButtons ||
+    !waterCheck.popupText.includes("Water / Non-Drivable Area") ||
+    !waterCheck.latestLog.includes("Blocked: Water body / non-drivable terrain.")
+  ) {
+    throw new Error(`Water rejection check failed: ${JSON.stringify(waterCheck)}`);
+  }
+
+  // 7. Verify addLog() caps ledgerEl.children.length <= 50
   const logCapCheck = await page.evaluate(() => {
     for (let i = 0; i < 65; i++) {
       addLog(`CAP-${i}`, `Log cap probe ${i}`, "info");
@@ -177,7 +216,7 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`Expected 1..50 ledger entries, got ${logCapCheck}`);
   }
 
-  // 7. Verify RESET wipes active markers, layers, and ledger cleanly
+  // 8. Verify RESET wipes active markers, layers, and ledger cleanly
   const resetCheck = await page.evaluate(() => {
     const center = map.getCenter();
     processTelemetry("HOTZONE", `${center.lat.toFixed(5)},${center.lng.toFixed(5)}`);
@@ -226,7 +265,7 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`RESET wipe check failed: ${JSON.stringify(resetCheck)}`);
   }
 
-  // 8. Verify 0 JS errors
+  // 9. Verify 0 JS errors
   console.log("Page errors:", pageErrors.length);
   console.log("Console errors (non-404):", consoleErrors.length);
 

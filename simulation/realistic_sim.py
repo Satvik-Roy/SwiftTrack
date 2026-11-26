@@ -23,6 +23,8 @@ LOGISTICS_NODES = {}
 # --- THE OSRM RATE LIMIT FIX ---
 ROUTE_CACHE: cachetools.LRUCache = cachetools.LRUCache(maxsize=5000)
 ROUTE_CACHE_LOCK: asyncio.Lock | None = None
+LAND_MASK_CACHE: cachetools.LRUCache = cachetools.LRUCache(maxsize=4000)
+LAND_MASK_LOCK: asyncio.Lock | None = None
 TELEMETRY_QUEUE: asyncio.Queue[str] | None = None
 
 
@@ -324,11 +326,112 @@ async def get_smart_route(session: aiohttp.ClientSession, start_lat: float, star
     return route, duration
 
 
-# --- THE GANGES GEOFENCE ---
-def get_valid_land_coord() -> tuple[float, float]:
-    lat = random.uniform(CITY_BOUNDS[0], CITY_BOUNDS[1])
-    lon = random.uniform(CITY_BOUNDS[2], CITY_BOUNDS[3])
-    return lat, lon
+async def snap_to_drivable_land(
+    session: aiohttp.ClientSession,
+    lat: float,
+    lon: float,
+    max_dist_m: float = 250.0,
+) -> tuple[float, float] | None:
+    cell_key = (round(lat, 3), round(lon, 3))
+
+    if LAND_MASK_LOCK:
+        async with LAND_MASK_LOCK:
+            if cell_key in LAND_MASK_CACHE:
+                return LAND_MASK_CACHE[cell_key]
+
+    if not OSRM_CIRCUIT_BREAKER.can_execute():
+        return None
+
+    url = f"https://router.project-osrm.org/nearest/v1/driving/{lon:.5f},{lat:.5f}?number=1"
+    try:
+        async with session.get(url, timeout=2.0) as response:
+            if response.status == 200:
+                data = await response.json()
+                waypoints = data.get("waypoints") or []
+                OSRM_CIRCUIT_BREAKER.record_success()
+                if data.get("code") == "Ok" and waypoints:
+                    wp = waypoints[0]
+                    dist_m = float(wp.get("distance", float("inf")))
+                    loc = wp.get("location") or []
+                    if dist_m <= max_dist_m and len(loc) >= 2:
+                        snapped = (float(loc[1]), float(loc[0]))
+                        if LAND_MASK_LOCK:
+                            async with LAND_MASK_LOCK:
+                                LAND_MASK_CACHE[cell_key] = snapped
+                        return snapped
+                if LAND_MASK_LOCK:
+                    async with LAND_MASK_LOCK:
+                        LAND_MASK_CACHE[cell_key] = None
+                return None
+            print(f"[OSRM NEAREST ERROR] Bad response status {response.status}")
+            OSRM_CIRCUIT_BREAKER.record_failure()
+    except asyncio.TimeoutError:
+        print(f"[OSRM NEAREST ERROR] Timeout snapping coord {lat:.5f},{lon:.5f}")
+        OSRM_CIRCUIT_BREAKER.record_failure()
+    except (aiohttp.ClientError, ValueError, TypeError, KeyError) as e:
+        print(f"[OSRM NEAREST ERROR] Snap failed for {lat:.5f},{lon:.5f}: {e}")
+        OSRM_CIRCUIT_BREAKER.record_failure()
+
+    return None
+
+
+async def resolve_land_hub(
+    session: aiohttp.ClientSession,
+    center_lat: float,
+    center_lon: float,
+    dlat: float,
+    dlon: float,
+) -> list[float]:
+    if dlat == 0.0 and dlon == 0.0:
+        snapped = await snap_to_drivable_land(session, center_lat, center_lon)
+        if snapped is not None:
+            return [snapped[0], snapped[1]]
+        for radius in (0.005, 0.010, 0.018):
+            for deg in range(0, 360, 30):
+                rad = math.radians(deg)
+                cand_lat = center_lat + radius * math.cos(rad)
+                cand_lon = center_lon + radius * math.sin(rad)
+                snapped = await snap_to_drivable_land(session, cand_lat, cand_lon)
+                if snapped is not None:
+                    return [snapped[0], snapped[1]]
+        return [center_lat, center_lon]
+
+    base_angle = math.atan2(dlon, dlat)
+    base_radius = math.hypot(dlat, dlon)
+    bearing_offsets_deg = [0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180]
+
+    for scale in (1.0, 0.7, 0.45, 0.25):
+        r = base_radius * scale
+        for deg_offset in bearing_offsets_deg:
+            angle = base_angle + math.radians(deg_offset)
+            cand_lat = center_lat + r * math.cos(angle)
+            cand_lon = center_lon + r * math.sin(angle)
+            snapped = await snap_to_drivable_land(session, cand_lat, cand_lon)
+            if snapped is not None:
+                return [snapped[0], snapped[1]]
+
+    if "HUB_CENTRAL" in LOGISTICS_NODES:
+        return list(LOGISTICS_NODES["HUB_CENTRAL"])
+    return [center_lat + dlat, center_lon + dlon]
+
+
+# --- THE GANGES GEOFENCE & LAND MASK ---
+async def get_valid_land_coord(session: aiohttp.ClientSession) -> tuple[float, float]:
+    if OSRM_CIRCUIT_BREAKER.can_execute():
+        for _ in range(6):
+            cand_lat = random.uniform(CITY_BOUNDS[0], CITY_BOUNDS[1])
+            cand_lon = random.uniform(CITY_BOUNDS[2], CITY_BOUNDS[3])
+            snapped = await snap_to_drivable_land(session, cand_lat, cand_lon)
+            if snapped is not None:
+                return snapped
+
+    if LOGISTICS_NODES:
+        _, hub_coords = random.choice(list(LOGISTICS_NODES.items()))
+        return (
+            hub_coords[0] + random.uniform(-0.002, 0.002),
+            hub_coords[1] + random.uniform(-0.002, 0.002),
+        )
+    return CITY_CENTER[0], CITY_CENTER[1]
 
 
 class Rider:
@@ -385,7 +488,7 @@ class Rider:
             _, hub_coords = random.choice(list(LOGISTICS_NODES.items()))
             self.current_lat, self.current_lon = hub_coords[0], hub_coords[1]
         else:
-            self.current_lat, self.current_lon = get_valid_land_coord()
+            self.current_lat, self.current_lon = await get_valid_land_coord(session)
 
         while True:
             state: GlobalState = await fetch_global_state()
@@ -490,10 +593,7 @@ class Rider:
                     session, self.current_lat, self.current_lon, hub_coords[0], hub_coords[1]
                 )
                 if not route_to_hub:
-                    self.current_lat, self.current_lon = (
-                        random.uniform(CITY_BOUNDS[0], CITY_BOUNDS[1]),
-                        random.uniform(CITY_BOUNDS[2], CITY_BOUNDS[3]),
-                    )
+                    self.current_lat, self.current_lon = await get_valid_land_coord(session)
 
             if not self.is_qrt or backpack:
                 await self.drive_route(route_to_hub, False)
@@ -601,13 +701,13 @@ async def simulate_heatmap() -> None:
         await asyncio.sleep(5)
 
 
-async def auto_order_generator() -> None:
+async def auto_order_generator(session: aiohttp.ClientSession) -> None:
     """Spawns synthetic AUTO-SYS orders; SURGE_STATE is emitted exclusively by simulate_heatmap()."""
     while True:
         await asyncio.sleep(random.uniform(5.0, 10.0))
 
         auto_id = f"AUTO-SYS-{random.randint(1000, 9999)}"
-        auto_lat, auto_lon = get_valid_land_coord()
+        auto_lat, auto_lon = await get_valid_land_coord(session)
         await send_to_db(f"SET {auto_id} {auto_lat:.5f},{auto_lon:.5f},STD\n")
 
 
@@ -626,7 +726,11 @@ async def main() -> None:
 
     print(f"🛰️  Geolocating {city} via Nominatim OSINT...")
     
-    global CITY_BOUNDS, CITY_CENTER, TRAFFIC_ZONE
+    global CITY_BOUNDS, CITY_CENTER, LAND_MASK_LOCK, ROUTE_CACHE_LOCK, TELEMETRY_QUEUE, TRAFFIC_ZONE
+    ROUTE_CACHE_LOCK = asyncio.Lock()
+    LAND_MASK_LOCK = asyncio.Lock()
+    TELEMETRY_QUEUE = asyncio.Queue(maxsize=10000)
+
     async with aiohttp.ClientSession() as session:
         headers = {"User-Agent": "SwiftTrack-Agent/1.0"}
         async with session.get(f"https://nominatim.openstreetmap.org/search?q={city}&format=json", headers=headers) as resp:
@@ -644,25 +748,25 @@ async def main() -> None:
                 MAX_DELTA = 0.045
                 CITY_BOUNDS = [lat - MAX_DELTA, lat + MAX_DELTA, lon - MAX_DELTA, lon + MAX_DELTA]
                 print(f"✅ Anchored to {lat}, {lon}. Clamped bounds: {CITY_BOUNDS}")
-                
+
             LOGISTICS_NODES.clear()
-            LOGISTICS_NODES.update({
-                "HUB_NORTH": [lat + 0.025, lon],
-                "HUB_CENTRAL": [lat, lon],
-                "HUB_SOUTH": [lat - 0.025, lon],
-                "HUB_WEST": [lat, lon - 0.025],
-                "HUB_EAST": [lat, lon + 0.025]
-            })
-            
+            hub_central = await resolve_land_hub(session, lat, lon, 0.0, 0.0)
+            LOGISTICS_NODES["HUB_CENTRAL"] = hub_central
+            hub_offsets = {
+                "HUB_NORTH": (0.025, 0.0),
+                "HUB_SOUTH": (-0.025, 0.0),
+                "HUB_WEST": (0.0, -0.025),
+                "HUB_EAST": (0.0, 0.025),
+            }
+            for hub_id, (dlat, dlon) in hub_offsets.items():
+                LOGISTICS_NODES[hub_id] = await resolve_land_hub(session, lat, lon, dlat, dlon)
+            print(f"🏭 Snapped land hubs: {LOGISTICS_NODES}")
+
             TRAFFIC_ZONE = {"lat": lat + 0.002, "lon": lon - 0.002, "radius": 0.012}
 
     print("🚦 Dispatching Fleet (15 Standard, 5 Quick Response)...")
     print("🔥 Igniting Predictive Demand Engine & AI Rebalancer...")
     print("🚧 Smart Choke-Point Routing Active...")
-    
-    global ROUTE_CACHE_LOCK, TELEMETRY_QUEUE
-    ROUTE_CACHE_LOCK = asyncio.Lock()
-    TELEMETRY_QUEUE = asyncio.Queue(maxsize=10000)
     
     # Flush database before new session starts
     await send_to_db("FLUSH\n")
@@ -700,7 +804,7 @@ async def main() -> None:
                 background_tasks.append(asyncio.create_task(rider.update_loop(session)))
 
             background_tasks.append(asyncio.create_task(simulate_heatmap()))
-            background_tasks.append(asyncio.create_task(auto_order_generator()))
+            background_tasks.append(asyncio.create_task(auto_order_generator(session)))
 
             flusher_task = asyncio.create_task(telemetry_flusher(TELEMETRY_QUEUE))
 

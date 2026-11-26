@@ -1268,9 +1268,9 @@
         document.getElementById("inspector-ui"),
       );
 
-      map.on("click", (e) => {
-        const lat = e.latlng.lat.toFixed(5);
-        const lon = e.latlng.lng.toFixed(5);
+      map.on("click", async (e) => {
+        let lat = e.latlng.lat.toFixed(5);
+        let lon = e.latlng.lng.toFixed(5);
         const latNum = parseFloat(lat);
         const lonNum = parseFloat(lon);
 
@@ -1286,6 +1286,51 @@
             addLog("SYS", "Order out of city bounds.", "warning");
             return;
           }
+        }
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 1500);
+        try {
+          const resp = await fetch(
+            `https://router.project-osrm.org/nearest/v1/driving/${lon},${lat}?number=1`,
+            { signal: controller.signal },
+          );
+          if (resp.ok) {
+            const data = await resp.json();
+            const wp =
+              Array.isArray(data.waypoints) && data.waypoints.length > 0
+                ? data.waypoints[0]
+                : null;
+            if (data.code !== "Ok" || !wp || wp.distance > 250) {
+              addLog(
+                "SYS",
+                "Blocked: Water body / non-drivable terrain.",
+                "warning",
+              );
+              const waterPopup = L.popup()
+                .setLatLng([latNum, lonNum])
+                .setContent("Water / Non-Drivable Area")
+                .openOn(map);
+              setTimeout(() => map.closePopup(waterPopup), 1500);
+              return;
+            }
+            if (Array.isArray(wp.location) && wp.location.length >= 2) {
+              lat = wp.location[1].toFixed(5);
+              lon = wp.location[0].toFixed(5);
+            }
+          } else {
+            console.warn(
+              "OSRM nearest returned non-OK status, failing open:",
+              resp.status,
+            );
+          }
+        } catch (err) {
+          console.warn(
+            "OSRM nearest check failed/timed out, failing open:",
+            err,
+          );
+        } finally {
+          clearTimeout(timeoutId);
         }
 
         const popupContent = document.createElement("div");
@@ -1323,7 +1368,10 @@
           createBtn("+ Cold Cargo", "COLD", "#00ccff", "#0b1325"),
         );
 
-        L.popup().setLatLng([lat, lon]).setContent(popupContent).openOn(map);
+        L.popup()
+          .setLatLng([parseFloat(lat), parseFloat(lon)])
+          .setContent(popupContent)
+          .openOn(map);
       });
 
       map.on("contextmenu", (e) => {
