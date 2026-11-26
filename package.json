@@ -1,4 +1,7 @@
 {
+  "scripts": {
+    "test:e2e": "node tests/smoke.js"
+  },
   "dependencies": {
     "playwright": "^1.63.0"
   }
