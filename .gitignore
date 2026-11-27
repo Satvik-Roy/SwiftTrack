@@ -10,3 +10,6 @@ backend/server
 backend/ledger_temp.txt
 __pycache__/
 *.pyc
+
+.cache/
+backend/.cache/
