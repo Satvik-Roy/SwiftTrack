@@ -1,5 +1,7 @@
 # SwiftTrack
 
+![SwiftTrack Live Command Center](docs/demo.gif)
+
 Polyglot distributed urban logistics simulator combining a custom C++17 TCP Pub/Sub + WAL storage engine, a Node.js WebSocket hydration gateway, an `asyncio` Python physics/routing engine, and a zero-build Leaflet telemetry SPA.
 
 ## Architecture
