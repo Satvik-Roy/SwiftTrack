@@ -7,14 +7,15 @@ Polyglot distributed urban logistics simulator combining a custom C++17 TCP Pub/
 ## Architecture
 
 ```mermaid
-flowchart LR
-    SIM["Python Async Physics Engine<br/>(asyncio, SpatialGrid, DBSCAN, OSRM)"] -- "TCP SET / FLUSH (:8080)" --> CPP["C++17 Broker & WAL<br/>(poll() event loop, KVStore, disk_mtx)"]
-    CPP -- "Pub/Sub SET / RESET" --> GW["Node.js Gateway<br/>(localStateCache, ws :3000)"]
-    GW -- "SYNC JSON & SET / RESET" --> FE["Frontend SPA<br/>(Nginx :8000, Leaflet + leaflet.heat)"]
-    FE -- "WS SET MANUAL / RALLY / SURGE_STATE" --> GW
+%%{init: {'flowchart': {'htmlLabels': false}}}%%
+flowchart TD
+    OSRM["Nominatim & OSRM APIs\n(route + nearest land mask)"] -. "HTTP (2-3s, CircuitBreaker)" .- SIM
+    SIM["Python Async Physics Engine\n(asyncio, SpatialGrid, DBSCAN)"] -- "TCP SET / FLUSH (:8080)" --> CPP
+    CPP["C++17 Broker & WAL\n(poll() loop, KVStore, disk_mtx)"] -- "Pub/Sub SET / RESET" --> GW
+    GW["Node.js Gateway\n(localStateCache, ws :3000)"] -- "SYNC JSON & SET / RESET" --> FE
+    FE["Frontend SPA\n(Nginx :8000, Leaflet)"] -- "WS MANUAL / RALLY / SURGE" --> GW
     GW -- "TCP SET" --> CPP
-    OSRM["Nominatim & OSRM APIs<br/>(route + nearest land mask)"] -. "HTTP (2-3s timeout, CircuitBreaker)" .- SIM
-    OSRM -. "HTTP nearest click guard (1.5s)" .- FE
+    OSRM -. "HTTP click guard (1.5s)" .- FE
 ```
 
 ## Quick Start
