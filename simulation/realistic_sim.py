@@ -35,6 +35,12 @@ class CircuitState(Enum):
     HALF_OPEN = 3
 
 
+class SnapStatus(Enum):
+    LAND = 1
+    WATER = 2
+    UNAVAILABLE = 3
+
+
 class CircuitBreaker:
     def __init__(self, failure_threshold: int = 3, recovery_timeout: float = 60.0) -> None:
         self.state = CircuitState.CLOSED
@@ -237,10 +243,17 @@ async def fetch_global_state() -> GlobalState:
 
                 elif parts[0] == "RALLY":
                     coords_str = parts[1].strip()
-                    coords = coords_str.split(",")
-                    if len(coords) == 2:
-                        state.rally_lat = float(coords[0])
-                        state.rally_lon = float(coords[1])
+                    if coords_str.upper() == "CLEAR":
+                        state.rally_lat = None
+                        state.rally_lon = None
+                    else:
+                        coords = coords_str.split(",")
+                        if len(coords) == 2:
+                            try:
+                                state.rally_lat = float(coords[0])
+                                state.rally_lon = float(coords[1])
+                            except ValueError:
+                                print(f"[STATE WARN] Invalid RALLY coordinates: {coords_str}")
 
                 elif parts[0] == "HOTZONE":
                     coords_str = parts[1].strip()
@@ -327,21 +340,22 @@ async def get_smart_route(session: aiohttp.ClientSession, start_lat: float, star
     return route, duration
 
 
-async def snap_to_drivable_land(
+async def _probe_drivable_land(
     session: aiohttp.ClientSession,
     lat: float,
     lon: float,
     max_dist_m: float = 250.0,
-) -> tuple[float, float] | None:
+) -> tuple[SnapStatus, tuple[float, float] | None]:
     cell_key = (round(lat, 3), round(lon, 3))
 
     if LAND_MASK_LOCK:
         async with LAND_MASK_LOCK:
             if cell_key in LAND_MASK_CACHE:
-                return LAND_MASK_CACHE[cell_key]
+                cached = LAND_MASK_CACHE[cell_key]
+                return (SnapStatus.LAND, cached) if cached is not None else (SnapStatus.WATER, None)
 
     if not OSRM_CIRCUIT_BREAKER.can_execute():
-        return None
+        return (SnapStatus.UNAVAILABLE, None)
 
     url = f"https://router.project-osrm.org/nearest/v1/driving/{lon:.5f},{lat:.5f}?number=1"
     try:
@@ -359,11 +373,11 @@ async def snap_to_drivable_land(
                         if LAND_MASK_LOCK:
                             async with LAND_MASK_LOCK:
                                 LAND_MASK_CACHE[cell_key] = snapped
-                        return snapped
+                        return (SnapStatus.LAND, snapped)
                 if LAND_MASK_LOCK:
                     async with LAND_MASK_LOCK:
                         LAND_MASK_CACHE[cell_key] = None
-                return None
+                return (SnapStatus.WATER, None)
             print(f"[OSRM NEAREST ERROR] Bad response status {response.status}")
             OSRM_CIRCUIT_BREAKER.record_failure()
     except asyncio.TimeoutError:
@@ -373,7 +387,17 @@ async def snap_to_drivable_land(
         print(f"[OSRM NEAREST ERROR] Snap failed for {lat:.5f},{lon:.5f}: {e}")
         OSRM_CIRCUIT_BREAKER.record_failure()
 
-    return None
+    return (SnapStatus.UNAVAILABLE, None)
+
+
+async def snap_to_drivable_land(
+    session: aiohttp.ClientSession,
+    lat: float,
+    lon: float,
+    max_dist_m: float = 250.0,
+) -> tuple[float, float] | None:
+    status, snapped = await _probe_drivable_land(session, lat, lon, max_dist_m=max_dist_m)
+    return snapped if status == SnapStatus.LAND else None
 
 
 async def resolve_land_hub(
@@ -383,18 +407,25 @@ async def resolve_land_hub(
     dlat: float,
     dlon: float,
 ) -> list[float]:
+    target_lat = center_lat + dlat
+    target_lon = center_lon + dlon
+
     if dlat == 0.0 and dlon == 0.0:
-        snapped = await snap_to_drivable_land(session, center_lat, center_lon)
-        if snapped is not None:
+        status, snapped = await _probe_drivable_land(session, center_lat, center_lon)
+        if status == SnapStatus.LAND and snapped is not None:
             return [snapped[0], snapped[1]]
+        if status == SnapStatus.UNAVAILABLE:
+            return [center_lat, center_lon]
         for radius in (0.005, 0.010, 0.018):
             for deg in range(0, 360, 30):
                 rad = math.radians(deg)
                 cand_lat = center_lat + radius * math.cos(rad)
                 cand_lon = center_lon + radius * math.sin(rad)
-                snapped = await snap_to_drivable_land(session, cand_lat, cand_lon)
-                if snapped is not None:
+                status, snapped = await _probe_drivable_land(session, cand_lat, cand_lon)
+                if status == SnapStatus.LAND and snapped is not None:
                     return [snapped[0], snapped[1]]
+                if status == SnapStatus.UNAVAILABLE:
+                    return [center_lat, center_lon]
         return [center_lat, center_lon]
 
     base_angle = math.atan2(dlon, dlat)
@@ -407,13 +438,15 @@ async def resolve_land_hub(
             angle = base_angle + math.radians(deg_offset)
             cand_lat = center_lat + r * math.cos(angle)
             cand_lon = center_lon + r * math.sin(angle)
-            snapped = await snap_to_drivable_land(session, cand_lat, cand_lon)
-            if snapped is not None:
+            status, snapped = await _probe_drivable_land(session, cand_lat, cand_lon)
+            if status == SnapStatus.LAND and snapped is not None:
                 return [snapped[0], snapped[1]]
+            if status == SnapStatus.UNAVAILABLE:
+                return [target_lat, target_lon]
 
     if "HUB_CENTRAL" in LOGISTICS_NODES:
         return list(LOGISTICS_NODES["HUB_CENTRAL"])
-    return [center_lat + dlat, center_lon + dlon]
+    return [target_lat, target_lon]
 
 
 # --- THE GANGES GEOFENCE & LAND MASK ---

@@ -43,7 +43,7 @@ python3 -m http.server 8000 --directory frontend
 ```bash
 npm run test:e2e
 ```
-Launches headless Chromium against `http://localhost:8000` ([`tests/smoke.js`](tests/smoke.js)) to verify Leaflet/heatmap mounting, 5 snapped hubs, real-time WebSocket marker mounting without reload, directional SVG rotation, `HOTZONE` rendering, OSRM water-click rejection, 50-entry ledger DOM capping, `FLUSH` -> `RESET` propagation, and 0 page/console errors.
+Launches headless Chromium against `http://localhost:8000` ([`tests/smoke.js`](tests/smoke.js)) to verify Leaflet/heatmap mounting, 5 snapped hubs, real-time WebSocket marker mounting without reload, directional SVG rotation & continuous South-boundary unwrap, `HOTZONE` and `RALLY CLEAR` handling, OSRM water-click rejection, 50-entry ledger DOM capping, `FLUSH` -> `RESET` propagation, and 0 page/console errors.
 
 ## Core Engineering Highlights
 
@@ -52,8 +52,16 @@ Launches headless Chromium against `http://localhost:8000` ([`tests/smoke.js`](t
 | C++ Broker & WAL | [`backend/main.cpp`](backend/main.cpp), [`backend/KVStore.cpp`](backend/KVStore.cpp) | Non-blocking `poll()` event loop with `MSG_NOSIGNAL`; `KVStore` offloads WAL writes to a joinable worker thread, serializes `ledger.txt` compaction/truncation via `disk_mtx`, and drains cleanly on `SIGINT`/`SIGTERM`. |
 | Spatial Batching | [`simulation/realistic_sim.py`](simulation/realistic_sim.py) (`SpatialGrid`) | 0.01 deg grid hashing (`_get_cell`) queries a 3x3 cell neighborhood instead of scanning all active orders during multi-stop pickup batching. |
 | Land Mask & OSRM Breaker | [`simulation/realistic_sim.py`](simulation/realistic_sim.py), [`frontend/index.html`](frontend/index.html) | 3-state `CircuitBreaker` guards OSRM HTTP pools (`3.0s` route / `2.0s` nearest); `LAND_MASK_CACHE` (`LRUCache(4000)`) snaps hubs, riders, and auto-orders onto drivable roads, paired with a `1.5s` `AbortController` frontend water-click guard. |
-| Surge Clustering | [`simulation/realistic_sim.py`](simulation/realistic_sim.py) (`simulate_heatmap`) | Scikit-learn `DBSCAN` (`eps=0.01`, `min_samples=3`) identifies dense order clusters to publish `HOTZONE` and `SURGE_STATE` telemetry. |
+| Surge Clustering | [`simulation/realistic_sim.py`](simulation/realistic_sim.py) (`simulate_heatmap`) | Scikit-learn `DBSCAN` (`eps=0.012`, `min_samples=3`) identifies dense order clusters to publish `HOTZONE` and `SURGE_STATE` telemetry. |
 | Decoupled Hydration | [`gateway/server.js`](gateway/server.js), [`frontend/index.html`](frontend/index.html) | Gateway maintains an in-memory `localStateCache`, emits instant `SYNC <JSON>` snapshots on browser connect, fans out incremental `SET`/`RESET` deltas, and resolves WS host dynamically via `window.location.hostname`. |
+
+## Engineering Tradeoffs, Failure Modes & Scaling Limits
+
+- **Single-Node C++ Broker vs. Horizontal Sharding:** Keeping all active key-value state and Pub/Sub fan-out inside one C++ `poll()` process yields `39,229.3 ops/s` in `8.96 MB` peak RSS without cross-node consensus overhead. Beyond single-region capacity or multi-region high availability, the broker would need hash-slot partitioning across Redis Cluster or durable partitioned streams via Kafka.
+- **Fixed `0.01°` `SpatialGrid` vs. Adaptive Spatial Indexing:** Uniform `0.01°` cell buckets across a 5 km urban box inspect at most 9 neighboring cells (`~5.72x–6.61x` faster than linear scan at `N=2,500–10,000`). In hyper-dense megacity hotspots, fixed cells skew unevenly and degrade toward within-bucket linear scans, where a QuadTree or Uber H3 hierarchical index would rebalance load dynamically.
+- **Single-Threaded Node.js Fan-Out Under Burst Loads:** While the C++ broker maintains `p99 = 1.926 ms` at 20 concurrent writers, broadcasting a 1,000-frame instantaneous burst to 25 WebSocket clients queues behind JSON/string frame serialization in Node.js's single event loop (`103.186 ms` burst `p99`). Scaling to hundreds of concurrent viewers would require WS frame batching, worker threads, or edge fan-out workers.
+- **OSRM Public API Degradation & Fail-Open Dispatch:** Public OSRM rate limits trip the 3-state `CircuitBreaker` (`failure_threshold=3`), degrading routing cleanly to straight-line Euclidean interpolation and hub-jitter spawns rather than stalling riders. On the client, the click-to-order water guard uses a `1.5s` `AbortController` timeout and fails open with a console warning so operators can still dispatch orders during upstream OSRM outages.
+- **QRT Rally Dispatch Caveat:** Issuing a `SET RALLY` overrides idle patrolling and interrupts QRT riders mid-dispatch to converge on the tactical coordinate; once `[ Clear Rally ]` emits `SET RALLY CLEAR`, [`fetch_global_state()`](simulation/realistic_sim.py) clears the target and QRT agents resume nearby unclaimed order ingestion.
 
 ## Measured Benchmarks & Container Footprint
 

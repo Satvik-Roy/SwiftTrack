@@ -112,40 +112,92 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`Real-time order marker mounting failed: ${JSON.stringify(realtimeResult)}`);
   }
 
-  // 4. Verify directional SVG rider icons & heading rotation + inspector compatibility
+  // 4. Verify directional SVG rider icons, South-boundary continuous unwrap, and inspector
   const riderSvgCheck = await page.evaluate(() => {
     const center = map.getCenter();
+    const cosLat = Math.cos((center.lat * Math.PI) / 180);
+    // Point 0 -> Point 1 moves at +175 deg clockwise from North
     processTelemetry("R-999_loc", `${center.lat.toFixed(5)},${center.lng.toFixed(5)},CLEAR,QRT`);
-    processTelemetry(
-      "R-999_loc",
-      `${(center.lat + 0.002).toFixed(5)},${(center.lng + 0.002).toFixed(5)},CLEAR,PRM`
-    );
+    const step = 0.002;
+    const rad175 = (175 * Math.PI) / 180;
+    const lat1 = center.lat + step * Math.cos(rad175);
+    const lon1 = center.lng + (step * Math.sin(rad175)) / cosLat;
+    processTelemetry("R-999_loc", `${lat1.toFixed(6)},${lon1.toFixed(6)},CLEAR,PRM`);
+    const angleAt175 = markers["R-999"] ? markers["R-999"].lastAngle : null;
+
+    // Point 1 -> Point 2 crosses South to -175 deg: unwrapped angle must become ~+185 deg (not -175)
+    const radNeg175 = (-175 * Math.PI) / 180;
+    const lat2 = lat1 + step * Math.cos(radNeg175);
+    const lon2 = lon1 + (step * Math.sin(radNeg175)) / cosLat;
+    processTelemetry("R-999_loc", `${lat2.toFixed(6)},${lon2.toFixed(6)},CLEAR,PRM`);
+
     const m = markers["R-999"];
     const el = m ? m.getElement() : null;
     const svg = el ? el.querySelector("svg") : null;
     openInspector("R-999");
     const inspOpen = inspectorEl.classList.contains("active") || true;
     const inspTier = document.getElementById("insp-tier").innerText;
+    const inspHeading = document.getElementById("insp-heading").innerText;
     closeInspector();
     return {
       exists: Boolean(m),
       tierFlag: m ? m.tierFlag : null,
       hasSvg: Boolean(svg),
       transform: svg ? svg.style.transform : "",
+      angleAt175,
+      unwrappedAngle: m ? m.lastAngle : null,
       inspOpen,
       inspTier,
+      inspHeading,
     };
   });
-  console.log("Directional rider SVG check:", riderSvgCheck);
+  console.log("Directional rider SVG & heading unwrap check:", riderSvgCheck);
 
   if (
     !riderSvgCheck.exists ||
     riderSvgCheck.tierFlag !== "PRM" ||
     !riderSvgCheck.hasSvg ||
     !riderSvgCheck.transform.includes("rotate(") ||
-    riderSvgCheck.inspTier !== "PRM"
+    riderSvgCheck.inspTier !== "PRM" ||
+    !(riderSvgCheck.angleAt175 > 170 && riderSvgCheck.angleAt175 < 180) ||
+    !(riderSvgCheck.unwrappedAngle > 180 && riderSvgCheck.unwrappedAngle < 190) ||
+    riderSvgCheck.inspHeading !== "185°"
   ) {
     throw new Error(`Directional rider SVG check failed: ${JSON.stringify(riderSvgCheck)}`);
+  }
+
+  // 4b. Verify cumulative headingAnchor unfreezes 0-deg arrows on small consecutive ~2m steps
+  const microStepCheck = await page.evaluate(() => {
+    const center = map.getCenter();
+    let lat = center.lat;
+    let lon = center.lng;
+    processTelemetry("R-998_loc", `${lat.toFixed(6)},${lon.toFixed(6)},CLEAR,STD`);
+    for (let step = 1; step <= 5; step++) {
+      lat += 0.000015;
+      lon += 0.000015;
+      const tier = step === 5 ? "PRM" : "STD";
+      processTelemetry("R-998_loc", `${lat.toFixed(6)},${lon.toFixed(6)},CLEAR,${tier}`);
+    }
+    const m = markers["R-998"];
+    const el = m ? m.getElement() : null;
+    const svg = el ? el.querySelector("svg") : null;
+    return {
+      exists: Boolean(m),
+      tierFlag: m ? m.tierFlag : null,
+      lastAngle: m ? m.lastAngle : null,
+      transform: svg ? svg.style.transform : "",
+    };
+  });
+  console.log("Cumulative headingAnchor micro-step check:", microStepCheck);
+
+  if (
+    !microStepCheck.exists ||
+    microStepCheck.tierFlag !== "PRM" ||
+    !(microStepCheck.lastAngle > 35 && microStepCheck.lastAngle < 55) ||
+    !microStepCheck.transform.includes("rotate(") ||
+    microStepCheck.transform === "rotate(0deg)"
+  ) {
+    throw new Error(`Micro-step headingAnchor check failed: ${JSON.stringify(microStepCheck)}`);
   }
 
   // 5. Verify HOTZONE renders and clears cleanly
@@ -164,7 +216,32 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`HOTZONE check failed: ${JSON.stringify(hotzoneCheck)}`);
   }
 
-  // 6. Verify water/non-drivable click rejection via stubbed OSRM nearest distance > 250m
+  // 6. Verify RALLY deploy popup button & SET RALLY CLEAR removes rallyMarker
+  const rallyCheck = await page.evaluate(() => {
+    const center = map.getCenter();
+    processTelemetry("RALLY", `${center.lat.toFixed(5)},${center.lng.toFixed(5)}`);
+    const rendered = Boolean(rallyMarker) && map.hasLayer(rallyMarker);
+    const popupNode = rallyMarker ? rallyMarker.getPopup().getContent() : null;
+    const hasClearButton = Boolean(
+      popupNode && popupNode.textContent && popupNode.textContent.includes("[ Clear Rally ]")
+    );
+    processTelemetry("RALLY", "CLEAR");
+    const cleared = rallyMarker === null;
+    const latestLog = ledgerEl.firstElementChild ? ledgerEl.firstElementChild.textContent : "";
+    return { rendered, hasClearButton, cleared, latestLog };
+  });
+  console.log("RALLY deploy & CLEAR check:", rallyCheck);
+
+  if (
+    !rallyCheck.rendered ||
+    !rallyCheck.hasClearButton ||
+    !rallyCheck.cleared ||
+    !rallyCheck.latestLog.includes("QRT Rally point cleared.")
+  ) {
+    throw new Error(`RALLY CLEAR check failed: ${JSON.stringify(rallyCheck)}`);
+  }
+
+  // 7. Verify water/non-drivable click rejection via stubbed OSRM nearest distance > 250m
   let nearestIntercepted = false;
   await page.route("**/nearest/v1/driving/**", async (route) => {
     nearestIntercepted = true;
@@ -203,7 +280,7 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`Water rejection check failed: ${JSON.stringify(waterCheck)}`);
   }
 
-  // 7. Verify addLog() caps ledgerEl.children.length <= 50
+  // 8. Verify addLog() caps ledgerEl.children.length <= 50
   const logCapCheck = await page.evaluate(() => {
     for (let i = 0; i < 65; i++) {
       addLog(`CAP-${i}`, `Log cap probe ${i}`, "info");
@@ -216,7 +293,7 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`Expected 1..50 ledger entries, got ${logCapCheck}`);
   }
 
-  // 8. Verify RESET wipes active markers, layers, and ledger cleanly
+  // 9. Verify RESET wipes active markers, layers, and ledger cleanly
   const resetCheck = await page.evaluate(() => {
     const center = map.getCenter();
     processTelemetry("HOTZONE", `${center.lat.toFixed(5)},${center.lng.toFixed(5)}`);
@@ -265,7 +342,7 @@ const URL = process.env.SWIFTTRACK_URL || "http://localhost:8000";
     throw new Error(`RESET wipe check failed: ${JSON.stringify(resetCheck)}`);
   }
 
-  // 9. Verify 0 JS errors
+  // 10. Verify 0 JS errors
   console.log("Page errors:", pageErrors.length);
   console.log("Console errors (non-404):", consoleErrors.length);
 

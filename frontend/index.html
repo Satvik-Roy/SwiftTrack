@@ -687,13 +687,10 @@
             data.currentLat.toFixed(4);
           document.getElementById("insp-lon").innerText =
             data.currentLon.toFixed(4);
-          if (data.currentAngle !== 0) {
-            let compassAngle = (90 - data.currentAngle + 360) % 360;
-            document.getElementById("insp-heading").innerText =
-              `${Math.round(compassAngle)}°`;
-          } else {
-            document.getElementById("insp-heading").innerText = `0°`;
-          }
+          const compassAngle =
+            ((Math.round(data.currentAngle) % 360) + 360) % 360;
+          document.getElementById("insp-heading").innerText =
+            `${compassAngle}°`;
 
           const tierEl = document.getElementById("insp-tier");
           tierEl.innerText = data.tierFlag;
@@ -771,22 +768,34 @@
 
           if (markers[id]) {
             const lastPos = markers[id].getLatLng();
-            currentAngle = markers[id].riderData
-              ? markers[id].riderData.currentAngle
-              : 0;
-            if (lastPos.lat !== currentLat || lastPos.lng !== currentLon) {
-              const dy = currentLat - lastPos.lat;
-              const dx = currentLon - lastPos.lng;
-              currentAngle = Math.atan2(dx, dy) * (180 / Math.PI);
+            const anchor = markers[id].headingAnchor || lastPos;
+            const dy = currentLat - anchor.lat;
+            const dx =
+              (currentLon - anchor.lng) *
+              Math.cos((currentLat * Math.PI) / 180);
+            if (Math.hypot(dx, dy) >= 0.00002) {
+              const rawAngle = Math.atan2(dx, dy) * (180 / Math.PI);
+              const prevAngle =
+                typeof markers[id].lastAngle === "number"
+                  ? markers[id].lastAngle
+                  : rawAngle;
+              const delta =
+                ((((rawAngle - prevAngle + 540) % 360) + 360) % 360) - 180;
+              markers[id].lastAngle = prevAngle + delta;
+              markers[id].headingAnchor = {
+                lat: currentLat,
+                lng: currentLon,
+              };
             }
+            currentAngle = markers[id].lastAngle || 0;
             if (markers[id].tierFlag !== normalizedTier) {
               markers[id].setIcon(riderIcons[normalizedTier]);
               markers[id].tierFlag = normalizedTier;
             }
             markers[id].setLatLng(currentPos);
             const markerEl = markers[id].getElement();
-            const svgEl = markerEl ? markerEl.querySelector("svg") : null;
-            if (svgEl) svgEl.style.transform = `rotate(${currentAngle}deg)`;
+            const iconEl = markerEl ? markerEl.querySelector("svg") : null;
+            if (iconEl) iconEl.style.transform = `rotate(${currentAngle}deg)`;
             markers[id].riderData = {
               currentLat,
               currentLon,
@@ -799,6 +808,8 @@
               icon: riderIcons[normalizedTier],
             }).addTo(map);
             markers[id].tierFlag = normalizedTier;
+            markers[id].headingAnchor = { lat: currentLat, lng: currentLon };
+            markers[id].lastAngle = 0;
             markers[id].riderData = {
               currentLat,
               currentLon,
@@ -817,11 +828,10 @@
               currentLat.toFixed(4);
             document.getElementById("insp-lon").innerText =
               currentLon.toFixed(4);
-            if (currentAngle !== 0) {
-              let compassAngle = (90 - currentAngle + 360) % 360;
-              document.getElementById("insp-heading").innerText =
-                `${Math.round(compassAngle)}°`;
-            }
+            const compassAngle =
+              ((Math.round(currentAngle) % 360) + 360) % 360;
+            document.getElementById("insp-heading").innerText =
+              `${compassAngle}°`;
 
             const tierEl = document.getElementById("insp-tier");
             tierEl.innerText = tierFlag;
@@ -943,26 +953,64 @@
             );
           }
         } else if (key === "RALLY") {
-          const coords = data.trim().split(",");
-          const isNewState = orderStates["RALLY"] !== data.trim();
-          orderStates[key] = data.trim();
-          if (coords.length === 2) {
-            const lat = parseFloat(coords[0]);
-            const lon = parseFloat(coords[1]);
-            if (isNewState)
-              addLog(
-                "SYS",
-                `QRT Rally Point deployed to ${lat}, ${lon}`,
-                "tactical",
-              );
+          const cleanRally = data.trim();
+          const isNewState = orderStates["RALLY"] !== cleanRally;
+          orderStates[key] = cleanRally;
+          if (cleanRally.toUpperCase() === "CLEAR") {
             if (rallyMarker) {
-              rallyMarker.setLatLng([lat, lon]);
-            } else {
-              rallyMarker = L.marker([lat, lon], {
-                icon: rallyIcon,
-              })
-                .addTo(map)
-                .bindPopup("QRT Rally Point");
+              if (map.hasLayer(rallyMarker)) map.removeLayer(rallyMarker);
+              rallyMarker = null;
+            }
+            addLog("SYS", "QRT Rally point cleared.", "tactical");
+          } else {
+            const coords = cleanRally.split(",");
+            if (coords.length === 2) {
+              const lat = parseFloat(coords[0]);
+              const lon = parseFloat(coords[1]);
+              if (isNewState)
+                addLog(
+                  "SYS",
+                  `QRT Rally Point deployed to ${lat}, ${lon}`,
+                  "tactical",
+                );
+              if (rallyMarker) {
+                rallyMarker.setLatLng([lat, lon]);
+              } else {
+                const rallyPopup = document.createElement("div");
+                rallyPopup.style.display = "flex";
+                rallyPopup.style.flexDirection = "column";
+                rallyPopup.style.gap = "6px";
+                const titleEl = document.createElement("div");
+                titleEl.innerText = "QRT Rally Point";
+                titleEl.style.fontWeight = "bold";
+                const clearBtn = document.createElement("button");
+                clearBtn.innerText = "[ Clear Rally ]";
+                clearBtn.style.padding = "4px 8px";
+                clearBtn.style.cursor = "pointer";
+                clearBtn.style.background = "#ff3366";
+                clearBtn.style.color = "#ffffff";
+                clearBtn.style.border = "none";
+                clearBtn.style.borderRadius = "4px";
+                clearBtn.style.fontWeight = "bold";
+                clearBtn.onclick = (ev) => {
+                  L.DomEvent.stopPropagation(ev);
+                  if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send("SET RALLY CLEAR\n");
+                  }
+                  map.closePopup();
+                };
+                rallyPopup.appendChild(titleEl);
+                rallyPopup.appendChild(clearBtn);
+
+                rallyMarker = L.marker([lat, lon], {
+                  icon: rallyIcon,
+                })
+                  .addTo(map)
+                  .bindPopup(rallyPopup);
+                rallyMarker.on("click", (e) => {
+                  L.DomEvent.stopPropagation(e);
+                });
+              }
             }
           }
           // FAR CRY AUTODRIVE: Listens to Python's demand calculation to toggle Surge UI
